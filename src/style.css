@@ -53,3 +53,11 @@ footer{padding-top:16px;font-size:12px}
  .pane{padding:12px}
 }
 @media(max-width:520px){.grid{grid-template-columns:1fr}.row,.toolbar,header{flex-wrap:wrap}.pane>.row:first-child{height:auto}}
+@media(min-width:776px) and (max-height:770px){
+ .shell{padding-top:16px;padding-bottom:10px}
+ .toolbar{margin-top:12px}
+ .pane,.settings{padding:14px}
+ textarea{height:clamp(90px,calc(100vh - 572px),192px)}
+ .status{min-height:50px}
+ footer{padding-top:12px}
+}
