@@ -9,3 +9,6 @@
 *.onnx
 *.log
 .env*
+/.setup-*/
+/cybervoice.exe
+/.codex/

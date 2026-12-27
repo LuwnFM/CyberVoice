@@ -1,0 +1,46 @@
+name: Windows preview
+on:
+  push:
+    branches: [test, main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Check native dependencies and setup syntax
+        shell: pwsh
+        run: |
+          [void][scriptblock]::Create((Get-Content setup.ps1 -Raw))
+          $name='sherpa-onnx-v1.13.8-win-x64-static-MT-Release-lib.tar.bz2'
+          $archive=Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/$name" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '56ffcf3c454c1f14f7bc9887286cc8143e7e542dc632804e1c447d5f8d534eaf') { throw 'Incorrect sherpa-onnx archive' }
+          "SHERPA_ONNX_ARCHIVE_DIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --release
+      - run: npm run tauri build -- --no-bundle
+      - run: Copy-Item src-tauri/target/release/cybervoice.exe ./
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CyberVoice-windows-x64
+          if-no-files-found: error
+          path: |
+            cybervoice.exe
+            setup.ps1
+            README.md
+            setup.cmd
