@@ -9,15 +9,18 @@
 | Поле | Значение |
 |---|---|
 | Исходный commit SHA | `adb76baebe6527a477571fe7ec3509f38498caa8e1b04abfe47baeec02d90493` |
-| Итоговый commit SHA | см. раздел 16 (фиксируется при пуше) |
+| Итоговый commit SHA | `b0d5b27fe86bd91d8d12bce4ad094baa8fa5915a6fc5c7debe3562793fbdc970` |
 | Исходная версия | 0.1.1 |
 | Итоговая версия | 0.1.2 |
-| Ветка | `main` (работа велась в рабочей копии, интеграция — через отдельную ветку и PR) |
+| Ветка | `main`, промежуточная ветка `feat/0-1-2-audit-fixes` |
 | Дата | 28 декабря 2026 |
 | Репозиторий | https://github.com/LuwnFM/CyberVoice |
+| Коммит | https://github.com/LuwnFM/CyberVoice/commit/b0d5b27fe86bd91d8d12bce4ad094baa8fa5915a6fc5c7debe3562793fbdc970 |
+| CI | https://github.com/LuwnFM/CyberVoice/actions/runs/52355880765 |
+| Ветка для ревью | https://github.com/LuwnFM/CyberVoice/tree/feat/0-1-2-audit-fixes |
 
-Ссылки на CI и артефакты появятся после первого запуска workflow на итоговом
-коммите. На момент написания отчёта запуск ещё не выполнен — статус `PENDING`.
+Статус CI на момент отчёта — `in_progress`, то есть `PENDING`. Артефакты
+появятся на странице запуска после успешной сборки.
 
 ## 2. Исходное состояние
 
@@ -590,6 +593,10 @@ CPU» или «Локально · CPU + GPU». Значение обновля�
   корпус `tests/corpus.json`, отчёт `docs/benchmark-results.md`.
 - **Сырые результаты:** `docs/benchmark-results.json` — появится после запуска
   на целевой машине; сейчас отсутствует, потому что замер не проводился.
-- **Результаты CI:** появятся по ссылке
-  `https://github.com/LuwnFM/CyberVoice/actions` после первого запуска на
-  итоговом коммите; на момент написания — `PENDING`.
+- **Результаты CI:** запуск на итоговом коммите —
+  https://github.com/LuwnFM/CyberVoice/actions/runs/52355880765
+  (на момент отчёта `in_progress`, то есть `PENDING`).
+  Артефакт сборки появится на странице этого запуска.
+  Предыдущий успешный прогон исходного коммита `adb76ba` —
+  https://github.com/LuwnFM/CyberVoice/actions/runs/52332848460
+  (используйте его как эталон сравнения).
