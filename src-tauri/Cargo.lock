@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "cybervoice"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bzip2 0.5.2",
  "cpal",

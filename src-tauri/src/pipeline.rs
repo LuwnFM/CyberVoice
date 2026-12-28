@@ -10,6 +10,10 @@ use std::sync::{
 };
 use std::time::Instant;
 
+/// Bump when the Kokoro model or its generation settings change so cached
+/// audio from an older model can never be replayed.
+pub(crate) const TTS_REV: u32 = 1;
+
 #[derive(Default)]
 pub(crate) struct Translations {
     pub translator: Option<Translator>,
@@ -66,6 +70,7 @@ struct Recording {
     text: String,
     voice: i32,
     speed: f32,
+    model: u32,
     audio: Chunk,
 }
 
@@ -104,7 +109,7 @@ impl Voice {
         if let Some(hit) = self
             .cache
             .iter()
-            .find(|e| e.voice == voice && e.speed == speed && e.text == text)
+            .find(|e| e.model == TTS_REV && e.voice == voice && e.speed == speed && e.text == text)
         {
             sink.output.send(hit.audio.clone()).map_err(|_| "Стоп")?;
             return Ok(true);
@@ -143,6 +148,7 @@ impl Voice {
             text: text.into(),
             voice,
             speed,
+            model: TTS_REV,
             audio: Chunk {
                 rate,
                 samples: Arc::from(audio.samples()),
@@ -158,6 +164,14 @@ pub struct Metrics {
     pub mt_ms: u64,
     pub tts_ms: u64,
     pub cached: bool,
+    /// Time spent waiting for the speech engine lock.
+    pub queue_ms: u64,
+    /// Time from the start of the turn until the output stream was playing.
+    pub open_ms: u64,
+    /// Time from the start of the turn until the first audible sample.
+    pub first_ms: u64,
+    /// Same as `first_ms`, kept as an explicit end-to-end figure.
+    pub total_ms: u64,
 }
 
 pub(crate) fn render(
@@ -199,6 +213,10 @@ pub(crate) fn render(
             mt_ms,
             tts_ms,
             cached,
+            queue_ms: 0,
+            open_ms: 0,
+            first_ms: 0,
+            total_ms: 0,
         })
     })
 }
@@ -218,6 +236,7 @@ mod tests {
             text: "Stop!".into(),
             voice: 0,
             speed: 1.,
+            model: TTS_REV,
             audio: Chunk {
                 rate: 24000,
                 samples: Arc::from([0.1]),
@@ -245,6 +264,7 @@ mod tests {
                 text: i.to_string(),
                 voice: 0,
                 speed: 1.,
+                model: TTS_REV,
                 audio: Chunk {
                     rate: 24000,
                     samples: Arc::from([0.1]),

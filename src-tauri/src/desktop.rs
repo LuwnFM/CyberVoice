@@ -4,22 +4,44 @@ use crate::{
     windows::{self, Desktop},
 };
 use cybervoice::{Engine, Result};
-use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst, mpsc};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering::SeqCst},
+    mpsc,
+};
 use std::time::Instant;
 use tauri::{Emitter, Manager, State};
+
+/// Fixed phrase for voice preview so every voice and speed is comparable.
+const PREVIEW_PHRASE: &str =
+    "Hey, choom. I've got a job for you. Interested, or should I find someone else?";
 
 pub struct App {
     recognition: Arc<Mutex<Engine>>,
     translation: Arc<Mutex<Engine>>,
     speech: Arc<Mutex<Engine>>,
     control: Mutex<Arc<Control>>,
+    preview: Mutex<Option<Arc<Control>>>,
+    /// True while a game line is being rendered and played.
+    rendering: Arc<AtomicBool>,
 }
+
+/// Clears the render flag even when the task fails or is cancelled.
+struct Busy(Arc<AtomicBool>);
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, SeqCst);
+    }
+}
+
 #[tauri::command]
 fn devices(input: bool) -> Result<Vec<String>> {
     audio::names(input)
 }
 #[tauri::command]
 fn begin(app: State<App>) {
+    // A game turn always wins over a voice preview.
+    app.stop_preview();
     let mut lock = app.control.lock().unwrap();
     lock.cancelled.store(true, SeqCst);
     *lock = Arc::new(Control::default());
@@ -32,6 +54,7 @@ fn finish(app: State<App>, cancel: bool) {
         radio::release();
     }
     job.start.get_or_init(Instant::now);
+    job.released_at.get_or_init(Instant::now);
     job.released.store(true, SeqCst);
 }
 impl App {
@@ -40,7 +63,86 @@ impl App {
         job.cancelled.store(true, SeqCst);
         job.released.store(true, SeqCst);
         radio::release();
+        self.stop_preview();
     }
+    fn stop_preview(&self) {
+        if let Ok(slot) = self.preview.lock()
+            && let Some(job) = slot.as_ref()
+        {
+            job.cancelled.store(true, SeqCst);
+        }
+    }
+}
+
+#[tauri::command]
+fn preview_stop(app: State<App>) {
+    app.stop_preview();
+}
+
+#[tauri::command]
+fn backend() -> &'static str {
+    cybervoice::gpu::label()
+}
+
+/// Synthesize the fixed preview phrase with the already loaded Kokoro model and
+/// play it on the Windows default output. Never uses the game output device.
+#[tauri::command]
+async fn preview(app: State<'_, App>, voice: i32, speed: f32) -> Result<()> {
+    if app.rendering.load(SeqCst) {
+        return Err("Идёт озвучка реплики. Повторите после завершения.".into());
+    }
+    let job = Arc::new(Control::default());
+    {
+        let mut slot = app
+            .preview
+            .lock()
+            .map_err(|_| "Перезапустите приложение".to_owned())?;
+        if let Some(old) = slot.replace(job.clone()) {
+            old.cancelled.store(true, SeqCst);
+        }
+    }
+    let speech = app.speech.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let device = audio::preview_route()?;
+        let (tx, rx) = mpsc::channel();
+        let cancel = job.cancelled.clone();
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(move || {
+                let mut guard = speech
+                    .lock()
+                    .map_err(|_| "Перезапустите приложение".to_owned())?;
+                if cancel.load(SeqCst) {
+                    return Err("Отменено".to_owned());
+                }
+                let result = guard.render(PREVIEW_PHRASE, None, voice, speed, tx, cancel.clone());
+                drop(guard);
+                if result.is_err() {
+                    cancel.store(true, SeqCst);
+                }
+                result
+            });
+            let played = audio::play(&device, rx, &job, None, |_| {});
+            if played.is_err() {
+                job.cancelled.store(true, SeqCst);
+            }
+            let result = producer.join().map_err(|_| "Ошибка движка".to_owned())?;
+            match (result, played) {
+                (Ok(_), Ok(_)) => Ok(()),
+                (Err(e), _) if e == "Отменено" => Ok(()),
+                (_, Err(e)) if e == "Отменено" => Ok(()),
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e),
+            }
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Ok(mut slot) = app.preview.lock()
+        && slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &job))
+    {
+        *slot = None;
+    }
+    result
 }
 
 #[derive(serde::Deserialize)]
@@ -111,7 +213,13 @@ async fn process(
         Task::Translate { .. } => app.translation.clone(),
         _ => app.speech.clone(),
     };
+    let is_render = matches!(&task, Task::Render { .. });
+    let rendering = app.rendering.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _busy = is_render.then(|| {
+            rendering.store(true, SeqCst);
+            Busy(rendering.clone())
+        });
         job.check()?;
         let locked = || {
             engine
@@ -122,7 +230,12 @@ async fn process(
             Task::Record { device, slang } => {
                 let mut guard = locked()?;
                 let ru = audio::capture(&device, &job, &mut guard, slang)?;
-                Ok(ru.into())
+                let asr_ms = job
+                    .released_at
+                    .get()
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                Ok(serde_json::json!({"text": ru, "asr_ms": asr_ms}))
             }
             Task::Translate { text, slang } => {
                 let mut guard = locked()?;
@@ -148,9 +261,11 @@ async fn process(
                 job.start.get_or_init(Instant::now);
                 let (tx, rx) = mpsc::channel();
                 let cancel = job.cancelled.clone();
+                let queued = Instant::now();
 
                 let producer = scope.spawn(move || {
                     let mut guard = locked()?;
+                    let queue_ms = queued.elapsed().as_millis() as u64;
                     if cancel.load(SeqCst) {
                         return Err("Отменено".to_owned());
                     }
@@ -159,7 +274,10 @@ async fn process(
                     if result.is_err() {
                         cancel.store(true, SeqCst);
                     }
-                    result
+                    result.map(|mut metrics| {
+                        metrics.queue_ms = queue_ms;
+                        metrics
+                    })
                 });
                 let played = audio::play(&device, rx, &job, radio_key, |ms| {
                     let _ = handle.emit_to("overlay", "onset", (id, ms));
@@ -174,8 +292,11 @@ async fn process(
                 {
                     return Err(e.clone());
                 }
-                let metrics = result?;
-                let first = played?;
+                let mut metrics = result?;
+                let (first, open_ms) = played?;
+                metrics.open_ms = open_ms;
+                metrics.first_ms = first;
+                metrics.total_ms = first;
                 Ok(serde_json::json!({"metrics":metrics,"first":first}))
             }),
         }
@@ -202,6 +323,9 @@ pub fn run() {
             windows::watch(app.handle().clone());
             if let Some(w) = app.get_webview_window("overlay") {
                 windows::restore_position(&w);
+                if let Ok(hwnd) = w.hwnd() {
+                    windows::watch_topmost(hwnd.0);
+                }
             }
             Ok(())
         })
@@ -222,12 +346,17 @@ pub fn run() {
             translation: Arc::new(Mutex::new(Engine::new(root.clone()))),
             speech: Arc::new(Mutex::new(Engine::new(root))),
             control: Default::default(),
+            preview: Default::default(),
+            rendering: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
             begin,
             finish,
             process,
             devices,
+            preview,
+            preview_stop,
+            backend,
             windows::panel,
             windows::options,
             windows::configure,
@@ -240,6 +369,7 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 let state = handle.state::<App>();
                 state.stop();
+                windows::stop_topmost();
             }
         });
 }

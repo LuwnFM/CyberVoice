@@ -3,10 +3,20 @@ use cybervoice::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::{
     Mutex,
-    atomic::{AtomicUsize, Ordering::SeqCst},
+    atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst},
 };
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Accessibility::{
+    EVENT_SYSTEM_FOREGROUND, HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, HWND_TOPMOST, IsWindowVisible, MSG, PostThreadMessageW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, TranslateMessage, WM_QUIT,
+};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Settings {
@@ -159,6 +169,87 @@ pub fn restore_position(w: &WebviewWindow) -> Option<()> {
     Some(())
 }
 
+static OVERLAY: AtomicUsize = AtomicUsize::new(0);
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// Re-assert topmost without moving, resizing or activating the overlay.
+///
+/// `SWP_NOACTIVATE` keeps the game focused, so the overlay never steals input.
+pub fn ensure_topmost(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let overlay = OVERLAY.load(SeqCst) as HWND;
+    if overlay.is_null() {
+        return;
+    }
+    if unsafe { IsWindowVisible(overlay) } != 0 {
+        ensure_topmost(overlay);
+    }
+}
+
+/// Event-driven topmost maintenance. There is no polling: the hook only fires
+/// when the foreground window changes and does nothing while the overlay is
+/// hidden. `WINEVENT_SKIPOWNPROCESS` ignores our own activation.
+pub fn watch_topmost(hwnd: HWND) {
+    OVERLAY.store(hwnd as usize, SeqCst);
+    let _ = std::thread::Builder::new()
+        .name("overlay-topmost".into())
+        .spawn(move || unsafe {
+            HOOK_THREAD.store(GetCurrentThreadId(), SeqCst);
+            let hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                std::ptr::null_mut(),
+                Some(on_foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            if hook.is_null() {
+                return;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            UnhookWinEvent(hook);
+        });
+}
+
+/// Ask the hook thread to leave its message loop and unhook.
+pub fn stop_topmost() {
+    let thread = HOOK_THREAD.swap(0, SeqCst);
+    if thread != 0 {
+        unsafe {
+            PostThreadMessageW(thread, WM_QUIT, 0, 0);
+        }
+    }
+}
+
 #[tauri::command]
 pub fn panel(handle: AppHandle, desk: State<Desktop>, action: &str) -> Result<()> {
     let w = handle
@@ -177,9 +268,11 @@ pub fn panel(handle: AppHandle, desk: State<Desktop>, action: &str) -> Result<()
                 w.show().map_err(|e| e.to_string())?;
                 w.set_focus().map_err(|e| e.to_string())?;
                 w.as_ref().set_focus().map_err(|e| e.to_string())?;
+                ensure_topmost(hwnd);
             } else {
                 // Dictation must not steal focus or keyboard input from the game.
                 radio::passive_visibility(hwnd, true);
+                ensure_topmost(hwnd);
             }
         }
         "return" | "hide" => {
@@ -189,6 +282,8 @@ pub fn panel(handle: AppHandle, desk: State<Desktop>, action: &str) -> Result<()
                 w.hide().map_err(|e| e.to_string())?;
                 // A passive show bypasses Tao, for which hide may be a no-op.
                 radio::passive_visibility(hwnd, false);
+            } else {
+                ensure_topmost(hwnd);
             }
         }
         "center" => {

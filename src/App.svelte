@@ -4,12 +4,16 @@
   import {listen} from '@tauri-apps/api/event';
   import Icon from './Icon.svelte';
   import {defaults,commands,capture,display} from './bindings.js';
+  import {createPreview} from './preview.js';
 
   const pages = [['keyboard','Управление'],['audio','Звук и речь'],['overlay','Оверлей']];
   let prefs = $state(structuredClone(defaults));
   let page = $state(0), editing = $state(-1), saving = $state(false);
   let error = $state(''), note = $state(''), model = $state('Прогрев моделей');
   let inputs = $state([]), outputs = $state([]), last = $state(null);
+  let previewState = $state({previewing:false,error:''});
+  const preview = createPreview(invoke, patch => Object.assign(previewState, patch));
+  let backend = $state('CPU');
   const barHeight=i=>2+Math.abs(Math.sin(i*1.9))* (5+36*Math.exp(-((i-17)**2)/35)+18*Math.exp(-((i-31)**2)/24));
   let timer;
   function show(s) {
@@ -18,6 +22,7 @@
   }
   async function save(change={},message='Настройки сохранены') {
     saving=true;
+    if('voice' in change || 'speed' in change) preview.invalidate();
     const next={...$state.snapshot(prefs),...change};
     try {
       await invoke('configure',{settings:next});
@@ -75,7 +80,10 @@
       }
       refresh();
     });
-    invoke('warmup',{slang:prefs.slang}).then(()=>model='Модели готовы').catch(e=>{model='Проверьте модели'; error=String(e);});
+    invoke('warmup',{slang:prefs.slang})
+      .then(()=>{model='Модели готовы';})
+      .catch(e=>{model='Проверьте модели'; error=String(e);})
+      .finally(()=>invoke('backend').then(v=>{if(v)backend=v;}).catch(()=>{}));
     const result=listen('report',e=>last=e.payload);
     return ()=>{clearTimeout(timer);result.then(off=>off());};
   });
@@ -113,9 +121,9 @@
         {/each}
       </svg>
       <div class="statusline"><i class={{warn:model!=='Модели готовы'}}></i>{model}</div>
-      <div class="fine">Локально · CPU</div>
+      <div class="fine">Локально · {backend}</div>
     </div>
-    <div class="credit">LuwnFM <span>0.1.1</span></div>
+    <div class="credit">LuwnFM <span>0.1.2</span></div>
   </aside>
   <div class="content">
     <header>
@@ -147,7 +155,11 @@
         <p class="explain">Для передачи в игру выберите CABLE Input здесь и CABLE Output как микрофон в игре.</p>
       </section>
       <section>
-        <div class="section-title"><h2>Английская речь</h2></div>
+        <div class="section-title"><h2>Английская речь</h2>
+          <button class="flat" disabled={saving} onclick={()=>preview.toggle(prefs.voice,prefs.speed)}>
+            <Icon name={previewState.previewing?'stop':'play'} size={15}/>{previewState.previewing?'Остановить':'Прослушать'}
+          </button>
+        </div>
         <label class="line"><Icon name="audio"/>Голос Kokoro
           <select value={prefs.voice} disabled={saving} onchange={e=>save({voice:Number(e.currentTarget.value)})}>
             {#each Array(11) as _,i}<option value={i}>Голос {i+1}</option>{/each}
@@ -155,7 +167,7 @@
         </label>
         <label class="line"><Icon name="arrow"/>Темп · {prefs.speed.toFixed(2)}×
           <input type="range" min="0.75" max="1.35" step="0.05" value={prefs.speed}
-            oninput={e=>prefs.speed=Number(e.currentTarget.value)} onchange={()=>save()}/>
+            oninput={e=>{prefs.speed=Number(e.currentTarget.value);preview.invalidate();}} onchange={()=>save({speed:prefs.speed})}/>
         </label>
         <div class="line"><Icon name="type"/>Сленг Cyberpunk · диктовка и перевод {@render toggle('slang','Сленг Cyberpunk')}</div>
       </section>
@@ -176,7 +188,7 @@
       {#if last}<p class="report">{last}</p>{/if}
     {/if}
     <footer>
-      <span class={{error}} role="status">{error||(editing>=0?'Нажмите клавишу или сочетание · Esc для отмены':note || (page===0?'Вне игры и при вводе текста бинды не срабатывают.':'Изменения сохраняются автоматически.'))}</span>
+      <span class={{error:error||previewState.error}} role="status">{error||previewState.error||(editing>=0?'Нажмите клавишу или сочетание · Esc для отмены':note || (page===0?'Вне игры и при вводе текста бинды не срабатывают.':'Изменения сохраняются автоматически.'))}</span>
       {#if page===0}<button class="flat" disabled={saving||editing>=0} onclick={()=>save({binds:defaults.binds})}><Icon name="reset" size={15}/>Сбросить клавиши</button>{/if}
     </footer>
   </div>

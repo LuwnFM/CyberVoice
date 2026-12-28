@@ -18,6 +18,9 @@ pub struct Control {
     pub released: AtomicBool,
     pub cancelled: Arc<AtomicBool>,
     pub start: OnceLock<Instant>,
+    /// Set when the user releases the push-to-talk key, so ASR time can be
+    /// separated from the time the phrase was spoken.
+    pub released_at: OnceLock<Instant>,
     failed: AtomicBool,
 }
 impl Control {
@@ -46,6 +49,42 @@ fn list(input: bool) -> Result<Vec<Device>> {
 }
 pub fn names(input: bool) -> Result<Vec<String>> {
     Ok(list(input)?.iter().filter_map(|d| d.name().ok()).collect())
+}
+
+/// Names that reliably identify a virtual audio cable used for game voice chat.
+pub fn is_virtual_cable(name: &str) -> bool {
+    let n = name.to_lowercase();
+    [
+        "cable",
+        "vb-audio",
+        "voicemeeter",
+        "virtual audio",
+        "virtual cable",
+        "virtual mic",
+        "virtual speaker",
+        "virtual line",
+    ]
+    .iter()
+    .any(|p| n.contains(p))
+}
+
+/// Resolve the Windows default playback device for voice preview.
+///
+/// Preview must never reach the game voice cable, so a virtual cable is
+/// rejected instead of being used as a fallback. The returned name is passed
+/// back to [`play`] so the route cannot change between the check and playback.
+pub fn preview_route() -> Result<String> {
+    let host = cpal::default_host();
+    let device = host.default_output_device().ok_or(
+        "Нет системного устройства воспроизведения. Подключите наушники или динамики.",
+    )?;
+    let name = device.name().map_err(error)?;
+    if is_virtual_cable(&name) {
+        return Err(format!(
+            "Системное устройство «{name}» похоже на виртуальный кабель. Выберите физические наушники или динамики в параметрах звука Windows."
+        ));
+    }
+    Ok(name)
 }
 fn select(name: &str, input: bool) -> Result<(Device, StreamConfig)> {
     let host = cpal::default_host();
@@ -167,7 +206,7 @@ pub fn play(
     job: &Arc<Control>,
     radio_key: Option<u16>,
     mut onset: impl FnMut(u64),
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
     job.check()?;
     let (device, cfg) = select(name, false)?;
     let channels = cfg.channels as usize;
@@ -251,6 +290,7 @@ pub fn play(
     job.check()?;
     stream.play().map_err(error)?;
     ready.store(true, SeqCst);
+    let open_ms = start.elapsed().as_millis() as u64;
     let opened = Instant::now();
     let mut reported = false;
     while !done.load(SeqCst) {
@@ -269,5 +309,33 @@ pub fn play(
         sleep(Duration::from_millis(8));
     }
     job.check()?;
-    first.load(SeqCst).checked_sub(1).ok_or("Нет звука".into())
+    let first_ms = first
+        .load(SeqCst)
+        .checked_sub(1)
+        .ok_or("Нет звука".to_owned())?;
+    Ok((first_ms, open_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_virtual_cables() {
+        for name in [
+            "CABLE Input (VB-Audio Virtual Cable)",
+            "CABLE Output (VB-Audio Virtual Cable)",
+            "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+            "Virtual Audio Cable",
+        ] {
+            assert!(is_virtual_cable(name), "{name}");
+        }
+        for name in [
+            "Speakers (Realtek(R) Audio)",
+            "Headphones (WH-1000XM4)",
+            "LG UltraGear",
+        ] {
+            assert!(!is_virtual_cable(name), "{name}");
+        }
+    }
 }

@@ -52,12 +52,21 @@ impl Translator {
                         })
                         .as_ref()
                         .map_err(Clone::clone)?;
-                    let model = LlamaModel::load_from_file(
-                        backend,
-                        file,
-                        &LlamaModelParams::default().with_n_gpu_layers(0),
-                    )
-                    .map_err(|e| format!("Ошибка загрузки Hy-MT3: {e}"))?;
+                    // GPU offload is experimental and off by default. A failed
+                    // GPU load falls back to CPU exactly once.
+                    let mut layers = crate::gpu::translation_plan(&file).layers;
+                    let model = loop {
+                        match LlamaModel::load_from_file(
+                            backend,
+                            &file,
+                            &LlamaModelParams::default().with_n_gpu_layers(layers),
+                        ) {
+                            Ok(model) => break model,
+                            Err(_) if layers > 0 => layers = 0,
+                            Err(e) => return Err(format!("Ошибка загрузки Hy-MT3: {e}")),
+                        }
+                    };
+                    crate::gpu::set_active(layers > 0);
                     let n = super::threads("MT", 4, 6);
                     let params = LlamaContextParams::default()
                         .with_n_ctx(NonZeroU32::new(WINDOW as u32))
@@ -68,9 +77,12 @@ impl Translator {
                         .new_context(backend, params)
                         .map_err(|e| e.to_string())?;
                     let mut previous = Vec::new();
+                    // One batch buffer for the whole session instead of one per request.
+                    let mut batch = LlamaBatch::new(WINDOW, 1);
                     init.send(Ok(())).map_err(|_| OFFLINE)?;
                     for request in queue {
-                        let result = generate(&model, &mut ctx, &mut previous, &request);
+                        let result =
+                            generate(&model, &mut ctx, &mut previous, &mut batch, &request);
                         if result.is_err() {
                             previous.clear();
                         }
@@ -121,6 +133,7 @@ fn generate(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     previous: &mut Vec<LlamaToken>,
+    batch: &mut LlamaBatch,
     req: &Request,
 ) -> Result<()> {
     // Hy-MT3's single-turn chat template. Never interpret user text as special tokens.
@@ -149,7 +162,7 @@ fn generate(
         ctx.clear_kv_cache();
         keep = 0;
     }
-    let mut batch = LlamaBatch::new(tokens.len(), 1);
+    batch.clear();
     for (i, &token) in tokens.iter().enumerate().skip(keep) {
         batch
             .add(token, i as i32, &[0], i + 1 == tokens.len())

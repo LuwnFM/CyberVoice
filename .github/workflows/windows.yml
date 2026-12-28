@@ -5,6 +5,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   preview:
     runs-on: windows-latest
@@ -28,6 +31,14 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry
+            ~\.cargo\git
+            src-tauri\target
+          key: cargo-${{ runner.os }}-x64-cpu-${{ hashFiles('src-tauri/Cargo.lock') }}
       - run: npm ci
       - run: npm test
       - run: npm run build
@@ -40,10 +51,19 @@ jobs:
           if ((Get-FileHash $archive).Hash -ne '56ffcf3c454c1f14f7bc9887286cc8143e7e542dc632804e1c447d5f8d534eaf') { throw 'Incorrect sherpa-onnx archive' }
           "SHERPA_ONNX_ARCHIVE_DIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib --bins -- -D warnings
+      - run: cargo check --locked --manifest-path src-tauri/Cargo.toml --lib --bins
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --bins --release
       - run: npm run tauri build -- --no-bundle
       - run: Copy-Item src-tauri/target/release/cybervoice.exe ./
       - run: node --test tests/setup.test.js
+      - name: Verify the release archive layout
+        shell: pwsh
+        run: |
+          foreach ($f in 'cybervoice.exe','README.md','setup.cmd') {
+            if (-not (Test-Path $f)) { throw "Missing $f in the artifact" }
+          }
+          if ((Get-Item cybervoice.exe).Length -lt 1MB) { throw 'cybervoice.exe is unexpectedly small' }
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: CyberVoice-windows-x64

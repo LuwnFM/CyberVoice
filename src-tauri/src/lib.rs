@@ -1,5 +1,6 @@
 mod unpack;
 pub use unpack::unpack_model;
+pub mod gpu;
 mod pipeline;
 mod slang;
 mod translation;
