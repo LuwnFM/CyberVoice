@@ -101,6 +101,7 @@ async fn preview(app: State<'_, App>, voice: i32, speed: f32) -> Result<()> {
             old.cancelled.store(true, SeqCst);
         }
     }
+    let slot_job = job.clone();
     let speech = app.speech.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let device = audio::preview_route()?;
@@ -140,7 +141,7 @@ async fn preview(app: State<'_, App>, voice: i32, speed: f32) -> Result<()> {
     if let Ok(mut slot) = app.preview.lock()
         && slot
             .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &job))
+            .is_some_and(|current| Arc::ptr_eq(current, &slot_job))
     {
         *slot = None;
     }
