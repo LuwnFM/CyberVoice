@@ -9,18 +9,19 @@
 | Поле | Значение |
 |---|---|
 | Исходный commit SHA | `adb76baebe6527a477571fe7ec3509f38498caa8e1b04abfe47baeec02d90493` |
-| Итоговый commit SHA | `b0d5b27fe86bd91d8d12bce4ad094baa8fa5915a6fc5c7debe3562793fbdc970` |
+| Итоговый commit SHA | `da39f960c78b9cbdc95e5d2dd277818c46a3a4f9f457bea0c70083faeca1e83c` |
 | Исходная версия | 0.1.1 |
 | Итоговая версия | 0.1.2 |
 | Ветка | `main`, промежуточная ветка `feat/0-1-2-audit-fixes` |
 | Дата | 28 декабря 2026 |
 | Репозиторий | https://github.com/LuwnFM/CyberVoice |
-| Коммит | https://github.com/LuwnFM/CyberVoice/commit/b0d5b27fe86bd91d8d12bce4ad094baa8fa5915a6fc5c7debe3562793fbdc970 |
-| CI | https://github.com/LuwnFM/CyberVoice/actions/runs/52355880765 |
+| Коммит | https://github.com/LuwnFM/CyberVoice/commit/da39f960c78b9cbdc95e5d2dd277818c46a3a4f9f457bea0c70083faeca1e83c |
+| CI (успешный) | https://github.com/LuwnFM/CyberVoice/actions/runs/52367256507 |
 | Ветка для ревью | https://github.com/LuwnFM/CyberVoice/tree/feat/0-1-2-audit-fixes |
 
-Статус CI на момент отчёта — `in_progress`, то есть `PENDING`. Артефакты
-появятся на странице запуска после успешной сборки.
+CI на итоговом коммите — **PASS** (job `preview`: fmt, clippy, check, тесты,
+сборка, проверка артефакта). Артефакт `CyberVoice-windows-x64` доступен на
+странице запуска.
 
 ## 2. Исходное состояние
 
@@ -593,10 +594,11 @@ CPU» или «Локально · CPU + GPU». Значение обновля�
   корпус `tests/corpus.json`, отчёт `docs/benchmark-results.md`.
 - **Сырые результаты:** `docs/benchmark-results.json` — появится после запуска
   на целевой машине; сейчас отсутствует, потому что замер не проводился.
-- **Результаты CI:** запуск на итоговом коммите —
-  https://github.com/LuwnFM/CyberVoice/actions/runs/52355880765
-  (на момент отчёта `in_progress`, то есть `PENDING`).
-  Артефакт сборки появится на странице этого запуска.
-  Предыдущий успешный прогон исходного коммита `adb76ba` —
-  https://github.com/LuwnFM/CyberVoice/actions/runs/52332848460
-  (используйте его как эталон сравнения).
+- **Результаты CI:** успешный запуск на итоговом коммите —
+  https://github.com/LuwnFM/CyberVoice/actions/runs/52367256507 (**PASS**).
+  Артефакт `CyberVoice-windows-x64` — на странице запуска.
+  Эталонный прогон исходного коммита `adb76ba` —
+  https://github.com/LuwnFM/CyberVoice/actions/runs/52332848460.
+  Промежуточные неудачные прогоны (fmt/clippy/тест KV-кэша) — 52355880765,
+  52356135545, 52356935788, 52359159475, 52360451257, 52361910061,
+  52363258021; каждый исправлялся отдельным коммитом, история сохранена.
