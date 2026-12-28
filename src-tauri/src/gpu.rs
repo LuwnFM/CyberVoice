@@ -151,8 +151,8 @@ impl<R: Read> Cursor<R> {
 fn skip_value<R: Read>(c: &mut Cursor<R>, ty: u32) -> Option<()> {
     match ty {
         0 | 1 | 7 => c.skip(1),
-        2 | 3 => c.skip(2),
-        4 | 5 | 6 => c.skip(4),
+        2..=3 => c.skip(2),
+        4..=6 => c.skip(4),
         8 => {
             let len = c.u64()?;
             c.skip(len)
@@ -165,7 +165,7 @@ fn skip_value<R: Read>(c: &mut Cursor<R>, ty: u32) -> Option<()> {
             }
             Some(())
         }
-        10 | 11 | 12 => c.skip(8),
+        10..=12 => c.skip(8),
         _ => None,
     }
 }

@@ -168,7 +168,7 @@ fn generate(
             .add(token, i as i32, &[0], i + 1 == tokens.len())
             .map_err(|e| e.to_string())?;
     }
-    ctx.decode(&mut batch).map_err(|e| e.to_string())?;
+    ctx.decode(batch).map_err(|e| e.to_string())?;
     *previous = tokens;
     let mut sampler = LlamaSampler::greedy();
     let mut bytes = Vec::new();
@@ -199,7 +199,7 @@ fn generate(
         batch
             .add(token, pos as i32, &[0], true)
             .map_err(|e| e.to_string())?;
-        ctx.decode(&mut batch).map_err(|e| e.to_string())?;
+        ctx.decode(batch).map_err(|e| e.to_string())?;
     }
     Err("Перевод неполный. Разделите реплику на части.".into())
 }
