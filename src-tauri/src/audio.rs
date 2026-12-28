@@ -75,9 +75,9 @@ pub fn is_virtual_cable(name: &str) -> bool {
 /// back to [`play`] so the route cannot change between the check and playback.
 pub fn preview_route() -> Result<String> {
     let host = cpal::default_host();
-    let device = host.default_output_device().ok_or(
-        "Нет системного устройства воспроизведения. Подключите наушники или динамики.",
-    )?;
+    let device = host
+        .default_output_device()
+        .ok_or("Нет системного устройства воспроизведения. Подключите наушники или динамики.")?;
     let name = device.name().map_err(error)?;
     if is_virtual_cable(&name) {
         return Err(format!(

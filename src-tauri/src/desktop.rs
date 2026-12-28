@@ -138,7 +138,9 @@ async fn preview(app: State<'_, App>, voice: i32, speed: f32) -> Result<()> {
     .await
     .map_err(|e| e.to_string())?;
     if let Ok(mut slot) = app.preview.lock()
-        && slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &job))
+        && slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &job))
     {
         *slot = None;
     }
