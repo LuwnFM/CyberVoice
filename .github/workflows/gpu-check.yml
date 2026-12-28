@@ -11,7 +11,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     env:
-      CUDAARCHS: '89'
+      CMAKE_GENERATOR: Ninja
+      CMAKE_CUDA_ARCHITECTURES: '89'
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
       LLAMA_STATIC_CRT: '1'
       CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
@@ -31,13 +32,21 @@ jobs:
         with:
           name: CyberVoice-windows-x64-CPU
           path: portable
-      - name: Install CUDA compiler and cuBLAS on the runner
-        uses: Jimver/cuda-toolkit@c35baa1a18fd1fc9dcf47c5bd839bf30559c0bc3 # v0.2.24
+      - name: Cache NVIDIA component archives
+        uses: actions/cache@v4
         with:
-          cuda: '12.9.0'
-          method: network
-          sub-packages: '["nvcc","cudart","cublas","cublas_dev","visual_studio_integration","cccl"]'
-      - run: nvcc --version
+          path: ${{ runner.temp }}/cuda-downloads
+          key: cuda-redist-win64-${{ hashFiles('scripts/cuda_windows.py') }}
+      - name: Verify and unpack CUDA 12.9 components
+        shell: pwsh
+        run: |
+          $cuda = Join-Path $env:RUNNER_TEMP 'cuda-12.9'
+          python scripts/cuda_windows.py $cuda "$env:RUNNER_TEMP\cuda-downloads"
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA component verification failed' }
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+          "CUDAToolkit_ROOT=$cuda" >> $env:GITHUB_ENV
+          "CUDACXX=$cuda\bin\nvcc.exe" >> $env:GITHUB_ENV
+          "$cuda\bin" >> $env:GITHUB_PATH
       - name: Cache cargo registry and build output
         uses: actions/cache@v4
         with:
@@ -45,7 +54,7 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             src-tauri\target
-          key: cargo-${{ runner.os }}-x64-cuda-${{ hashFiles('src-tauri/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-x64-cuda-ninja-12.9-${{ hashFiles('src-tauri/Cargo.lock') }}
       - name: Check native dependencies
         shell: pwsh
         run: |
@@ -55,7 +64,29 @@ jobs:
           if ((Get-FileHash $archive).Hash -ne '56ffcf3c454c1f14f7bc9887286cc8143e7e542dc632804e1c447d5f8d534eaf') { throw 'Incorrect sherpa-onnx archive' }
           "SHERPA_ONNX_ARCHIVE_DIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - name: Build isolated CUDA translator for RTX 40 series
-        run: cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features cuda --example accelerator
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio 2022 C++ tools not found' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
+          Get-Command cl.exe,ninja.exe,nvcc.exe -ErrorAction Stop
+          nvcc --version
+          if ($LASTEXITCODE -ne 0) { throw 'nvcc failed to start' }
+          # Compile and link without attempting to access a physical GPU on the runner.
+          $probe = Join-Path $env:RUNNER_TEMP 'cuda-probe.cu'
+          @'
+          #include <cuda_runtime.h>
+          #include <cuda/std/array>
+          #include <cublas_v2.h>
+          __global__ void probe() {}
+          int main() { cublasHandle_t h; probe<<<1,1>>>(); return cublasCreate(&h); }
+          '@ | Set-Content -Encoding ascii $probe
+          nvcc -arch=sm_89 -std=c++17 --cudart shared $probe -lcublas -o "$env:RUNNER_TEMP\cuda-probe.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA compilation or cuBLAS link failed' }
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features cuda --example accelerator
       - name: Stage and smoke test GPU package without models or NVIDIA hardware
         shell: pwsh
         run: |
@@ -64,7 +95,7 @@ jobs:
           foreach ($dll in 'cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll') {
             Copy-Item "$env:CUDA_PATH\bin\$dll" $bin
           }
-          if (Test-Path "$env:CUDA_PATH\EULA.txt") { Copy-Item "$env:CUDA_PATH\EULA.txt" $bin }
+          Copy-Item "$env:CUDA_PATH\licenses" $bin -Recurse
           Push-Location portable
           .\bench.exe --check
           if ($LASTEXITCODE -ne 0) { throw 'Missing CPU fallback' }
