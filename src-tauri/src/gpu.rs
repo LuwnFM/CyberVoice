@@ -252,8 +252,8 @@ mod tests {
 
     #[test]
     fn kv_cache_matches_f16_k_and_v() {
-        // 2 (K,V) * 2048 tokens * 8 kv heads * 128 dim * 2 bytes
-        assert_eq!(shape().kv_bytes_per_layer(2048), 16_777_216);
+        // 2 (K,V) * 2048 tokens * 8 kv heads * 128 dim * 2 bytes = 8 MiB
+        assert_eq!(shape().kv_bytes_per_layer(2048), 8_388_608);
     }
 
     #[test]
