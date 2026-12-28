@@ -19,7 +19,7 @@ fn required(dir: &Path, file: &str) -> Result<Option<String>> {
     let path = dir.join(file);
     if !path.exists() {
         return Err(format!(
-            "Отсутствует {}. Запустите setup.ps1.",
+            "Отсутствует {}. Запустите setup.cmd.",
             path.display()
         ));
     }

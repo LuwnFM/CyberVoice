@@ -51,7 +51,7 @@ impl Translator {
             "llama-server"
         });
         if !binary.is_file() || !model.is_file() {
-            return Err("Нет переводчика. Запустите setup.ps1 рядом с программой.".into());
+            return Err("Нет переводчика. Запустите setup.cmd рядом с программой.".into());
         }
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|s| s.local_addr())

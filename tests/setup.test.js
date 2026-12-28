@@ -1,0 +1,92 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join, dirname} from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+const cmd=readFileSync('setup.cmd','utf8');
+test('the installer and shipped files do not require PowerShell scripts',()=>{
+  assert.doesNotMatch(cmd,/powershell|pwsh|\.ps1|executionpolicy|unblock-file/i);
+  assert.doesNotMatch(readFileSync('.github/workflows/windows.yml','utf8'),/setup\.ps1/i);
+  assert.equal(cmd.match(/\b[a-f0-9]{64}\b/g)?.length,4);
+  assert.match(cmd,/--proto "=https" --proto-redir "=https"/);
+});
+
+test('Windows setup handles source, portable, upgrade, offline reuse and corrupt files',
+  {skip:process.platform!=='win32'},t=>{
+    const temp=mkdtempSync(join(tmpdir(),'cv-test-'));
+    t.after(()=>rmSync(temp,{recursive:true,force:true}));
+    const root=join(temp,'Игра & голос (1)!');
+    const dist=join(temp,'dist');
+    const data=join(temp,'data');
+    for (const dir of [root,dist,data]) mkdirSync(dir);
+    const script=join(root,'setup.cmd');
+    const run=(args,expected=0)=>{
+      const result=spawnSync(process.env.ComSpec,['/d','/c','setup.cmd','-NoPause',...args],{
+        cwd:root,timeout:30000,encoding:'utf8',windowsHide:true
+      });
+      assert.equal(result.status,expected,[args,result.error,result.stdout,result.stderr].join('\n'));
+      assert.ok(!readdirSync(root).some(n=>n.startsWith('.setup-')));
+      return result.stdout;
+    };
+    writeFileSync(script,cmd);
+    assert.match(run([],2),/CyberVoice-windows-x64/);
+    run(['-TextOnly'],2);
+    run(['-bad-option'],2);
+    run(['-Help']);
+    assert.ok(!existsSync(join(root,'models')));
+
+    const asr='sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8';
+    const tts='kokoro-int8-en-v0_19';
+    const tar=join(process.env.SystemRoot,'System32','tar.exe');
+    const bundle=(name,files)=>{
+      const src=join(data,name);
+      for(const path of files) {
+        const file=join(src,path);
+        mkdirSync(dirname(file),{recursive:true});
+        writeFileSync(file,'fixture');
+      }
+      const zip=name==='runtime';
+      const out=join(dist,zip?'llama.zip':name+'.tar.bz2');
+      execFileSync(tar,[zip?'-acf':'-cjf',out,'-C',zip?src:data,zip?'.':name]);
+    };
+    bundle('runtime',['llama-server.exe','llama-server-impl.dll','llama.dll','ggml.dll','ggml-base.dll']);
+    bundle(tts,['tokens.txt','voices.bin','espeak-ng-data/phondata','model.int8.onnx']);
+    bundle(asr,['tokens.txt','bpe.vocab','encoder.int8.onnx','encoder.int8.weights','decoder.int8.onnx','joiner.int8.onnx']);
+    writeFileSync(join(dist,'translation.gguf'),'model');
+    // Substitute only the test copy's download source and expected hashes.
+    // The production installer accepts no URL, path or hash overrides.
+    const dest=pathToFileURL(dist).href.replaceAll('%','%%');
+    const local=cmd.replace('--proto "=https" --proto-redir "=https"','--proto "=file"')
+      .replace('"%stage%\\%~2" "%~1"','"%stage%\\%~2" "'+dest+'/%~2"')
+      .replace(/^.*\b[a-f0-9]{64}\b.*$/gm,line=>{
+        const file=line.includes('tts-models')?tts+'.tar.bz2':line.includes('asr-models')?asr+'.tar.bz2':
+          line.includes('llama.zip')?'llama.zip':'translation.gguf';
+        return line.replace(/\b[a-f0-9]{64}\b/,createHash('sha256').update(readFileSync(join(dist,file))).digest('hex'));
+      });
+    assert.ok(local.includes('file:///'));
+    writeFileSync(script,local);
+    run(['-Dev','-TextOnly']);
+    assert.ok(existsSync(join(root,'models',tts,'voices.bin')));
+    assert.ok(!existsSync(join(root,'models',asr)));
+    writeFileSync(join(root,'cybervoice.exe'),'placeholder');
+    const archive=join(dist,asr+'.tar.bz2');
+    const valid=readFileSync(archive);
+    writeFileSync(archive,'bad archive');
+    assert.match(run([],1),/SHA-256 mismatch/);
+    assert.ok(!existsSync(join(root,'models',asr)));
+    writeFileSync(archive,valid);
+    run([]);
+    assert.ok(existsSync(join(root,'models',asr,'bpe.vocab')));
+    rmSync(dist,{recursive:true});
+    run([]);
+    run(['-textonly']);
+    rmSync(join(root,'models',asr,'tokens.txt'));
+    assert.match(run([],1),/Missing .*tokens.txt/);
+    run(['-TextOnly']);
+    writeFileSync(join(root,'models','translation.gguf'),'corrupt');
+    assert.match(run(['-TextOnly'],1),/SHA-256 mismatch/);
+  });

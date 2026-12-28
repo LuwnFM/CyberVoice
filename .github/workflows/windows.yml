@@ -27,10 +27,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
-      - name: Check native dependencies and setup syntax
+      - name: Check native dependencies
         shell: pwsh
         run: |
-          [void][scriptblock]::Create((Get-Content setup.ps1 -Raw))
           $name='sherpa-onnx-v1.13.8-win-x64-static-MT-Release-lib.tar.bz2'
           $archive=Join-Path $env:RUNNER_TEMP $name
           Invoke-WebRequest "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/$name" -OutFile $archive
@@ -46,6 +45,5 @@ jobs:
           if-no-files-found: error
           path: |
             cybervoice.exe
-            setup.ps1
             README.md
             setup.cmd
