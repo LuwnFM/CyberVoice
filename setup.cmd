@@ -43,8 +43,13 @@ exit /b 0
 
 :start
 pushd "%~dp0" || goto finish
-if defined dev goto prepare
-if exist "cybervoice.exe" goto prepare
+set "exe=.\cybervoice.exe"
+if exist "%exe%" goto prepare
+if defined dev (
+    cargo build --locked --manifest-path src-tauri\Cargo.toml --bin cybervoice || goto leave
+    set "exe=src-tauri\target\debug\cybervoice.exe"
+    goto prepare
+)
 echo CyberVoice.exe is missing. This may be the source archive.
 echo Open the latest successful main build and download CyberVoice-windows-x64:
 echo %builds%
@@ -54,7 +59,7 @@ set "status=2"
 goto leave
 
 :prepare
-for %%F in (curl.exe tar.exe certutil.exe findstr.exe) do (
+for %%F in (curl.exe certutil.exe findstr.exe) do (
     if not exist "%bin%\%%F" (
         echo Required Windows tool is missing: %%F
         goto leave
@@ -80,24 +85,10 @@ exit /b %status%
 if not exist "models\" (
     mkdir "models" || exit /b 1
 )
-call :runtime || exit /b 1
 call :translation || exit /b 1
 call :speech tts-models kokoro-int8-en-v0_19 c9f0dd393615805b0bab050c340834d5e684e732aec91c0e860cd30e982c08bd "tokens.txt voices.bin espeak-ng-data\phondata model.int8.onnx" || exit /b 1
 if defined textOnly exit /b 0
 call :speech asr-models sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8 45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d "tokens.txt bpe.vocab encoder.int8.onnx encoder.int8.weights decoder.int8.onnx joiner.int8.onnx" || exit /b 1
-exit /b 0
-
-:runtime
-set "files=llama-server.exe llama-server-impl.dll llama.dll ggml.dll ggml-base.dll"
-if exist "runtime" (
-    call :checkFiles "runtime" "%files%" || exit /b 1
-    exit /b 0
-)
-call :download "https://github.com/ggml-org/llama.cpp/releases/download/b13735/llama-b13735-bin-win-cpu-x64.zip" "llama.zip" 00c6c040dd4937e81dd1a0c9960a2e7c26d6b72eb80c0c69d4c42e1f679c21fc || exit /b 1
-mkdir "%stage%\runtime" || exit /b 1
-"%bin%\tar.exe" -xf "%stage%\llama.zip" -C "%stage%\runtime" || exit /b 1
-call :checkFiles "%stage%\runtime" "%files%" || exit /b 1
-move "%stage%\runtime" "runtime" >nul || exit /b 1
 exit /b 0
 
 :translation
@@ -116,7 +107,12 @@ if exist "models\%~2" (
     exit /b 0
 )
 call :download "https://github.com/k2-fsa/sherpa-onnx/releases/download/%~1/%~2.tar.bz2" "%~2.tar.bz2" "%~3" || exit /b 1
-"%bin%\tar.exe" -xf "%stage%\%~2.tar.bz2" -C "%stage%" || exit /b 1
+echo Extracting %~2
+start "" /wait "%exe%" --unpack-model "%stage%" "%~2"
+if errorlevel 1 (
+    echo Cannot unpack %~2. Use cybervoice.exe from the same ZIP as setup.cmd.
+    exit /b 1
+)
 call :checkFiles "%stage%\%~2" "%~4" || exit /b 1
 move "%stage%\%~2" "models\%~2" >nul || exit /b 1
 exit /b 0

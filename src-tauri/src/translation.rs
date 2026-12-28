@@ -1,12 +1,185 @@
 use super::Result;
-use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use llama_cpp_2::{
+    context::{LlamaContext, params::LlamaContextParams},
+    llama_backend::LlamaBackend,
+    llama_batch::LlamaBatch,
+    model::{LlamaModel, params::LlamaModelParams},
+    sampling::LlamaSampler,
+    token::LlamaToken,
+};
+use std::{
+    num::NonZeroU32,
+    path::Path,
+    sync::{OnceLock, mpsc},
+};
 
+const WINDOW: usize = 2048;
+const OUTPUT: usize = 384;
+const OFFLINE: &str = "Переводчик остановлен";
+static BACKEND: OnceLock<Result<LlamaBackend>> = OnceLock::new();
+
+struct Request {
+    prompt: String,
+    reply: mpsc::Sender<Result<Option<String>>>,
+}
+
+// Keep the borrowing context on its owning thread for the entire model lifetime.
+pub struct Translator {
+    requests: mpsc::Sender<Request>,
+}
+impl Translator {
+    pub fn start(root: &Path) -> Result<Self> {
+        let file = root.join("models/translation.gguf");
+        if !file.is_file() {
+            return Err("Нет translation.gguf. Запустите setup.cmd рядом с программой.".into());
+        }
+        let (requests, queue) = mpsc::channel::<Request>();
+        let (init, ready) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("hy-mt".into())
+            .spawn(move || {
+                let run = || -> Result<()> {
+                    let backend = BACKEND
+                        .get_or_init(|| {
+                            let mut b = LlamaBackend::init().map_err(|e| e.to_string())?;
+                            b.void_logs();
+                            Ok(b)
+                        })
+                        .as_ref()
+                        .map_err(Clone::clone)?;
+                    let model = LlamaModel::load_from_file(
+                        backend,
+                        file,
+                        &LlamaModelParams::default().with_n_gpu_layers(0),
+                    )
+                    .map_err(|e| format!("Ошибка загрузки Hy-MT3: {e}"))?;
+                    let n = super::threads("MT", 4, 6);
+                    let params = LlamaContextParams::default()
+                        .with_n_ctx(NonZeroU32::new(WINDOW as u32))
+                        .with_n_batch(WINDOW as u32)
+                        .with_n_threads(n)
+                        .with_n_threads_batch(n);
+                    let mut ctx = model
+                        .new_context(backend, params)
+                        .map_err(|e| e.to_string())?;
+                    let mut previous = Vec::new();
+                    init.send(Ok(())).map_err(|_| OFFLINE)?;
+                    for request in queue {
+                        let result = generate(&model, &mut ctx, &mut previous, &request);
+                        if result.is_err() {
+                            previous.clear();
+                        }
+                        let _ = request.reply.send(result.map(|_| None));
+                    }
+                    Ok(())
+                };
+                if let Err(e) = run() {
+                    let _ = init.send(Err(e));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        ready.recv().map_err(|_| OFFLINE)??;
+        Ok(Self { requests })
+    }
+
+    pub fn translate(
+        &self,
+        ru: &str,
+        cyberpunk: bool,
+        mut emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<String> {
+        let (reply, rx) = mpsc::channel();
+        self.requests
+            .send(Request {
+                prompt: prompt(ru, cyberpunk),
+                reply,
+            })
+            .map_err(|_| OFFLINE)?;
+        let mut text = String::new();
+        let mut sent = 0;
+        while let Some(delta) = rx.recv().map_err(|_| OFFLINE)?? {
+            text.push_str(&delta);
+            if text.contains('\0') || text.chars().count() > 900 {
+                return Err("Слишком длинный перевод".into());
+            }
+            sent += sentences(&text[sent..], &mut emit)?;
+        }
+        super::validate(&text, 900)?;
+        flush(&text[sent..], &mut emit)?;
+        Ok(text.trim().to_owned())
+    }
+}
+
+fn generate(
+    model: &LlamaModel,
+    ctx: &mut LlamaContext<'_>,
+    previous: &mut Vec<LlamaToken>,
+    req: &Request,
+) -> Result<()> {
+    // Hy-MT3's single-turn chat template. Never interpret user text as special tokens.
+    let vocab = model.vocab();
+    let mut tokens = vocab.tokenize(
+        "<｜hy_begin▁of▁sentence｜><｜hy_User｜>".as_bytes(),
+        false,
+        true,
+    );
+    tokens.extend(vocab.tokenize(req.prompt.as_bytes(), false, false));
+    tokens.extend(vocab.tokenize("<｜hy_Assistant｜>".as_bytes(), false, true));
+    if tokens.len() + OUTPUT > WINDOW {
+        return Err("Разделите реплику на части.".into());
+    }
+    let mut keep = previous
+        .iter()
+        .zip(&tokens)
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(tokens.len() - 1);
+    if keep == 0
+        || !ctx
+            .clear_kv_cache_seq(Some(0), Some(keep as u32), None)
+            .unwrap_or(false)
+    {
+        ctx.clear_kv_cache();
+        keep = 0;
+    }
+    let mut batch = LlamaBatch::new(tokens.len(), 1);
+    for (i, &token) in tokens.iter().enumerate().skip(keep) {
+        batch
+            .add(token, i as i32, &[0], i + 1 == tokens.len())
+            .map_err(|e| e.to_string())?;
+    }
+    ctx.decode(&mut batch).map_err(|e| e.to_string())?;
+    *previous = tokens;
+    let mut sampler = LlamaSampler::greedy();
+    let mut bytes = Vec::new();
+    for pos in previous.len()..previous.len() + OUTPUT {
+        let token = sampler.sample(ctx, -1);
+        if vocab.is_eog(token) {
+            return if bytes.is_empty() {
+                Ok(())
+            } else {
+                Err("Неполный символ в переводе".into())
+            };
+        }
+        bytes.extend(vocab.token_to_piece(token, false, None));
+        match std::str::from_utf8(&bytes) {
+            Ok(delta) => {
+                req.reply
+                    .send(Ok(Some(delta.into())))
+                    .map_err(|_| OFFLINE)?;
+                bytes.clear();
+            }
+            Err(e) if e.error_len().is_none() => (),
+            Err(_) => return Err("Ошибка кодировки перевода".into()),
+        }
+        batch.clear();
+        batch
+            .add(token, pos as i32, &[0], true)
+            .map_err(|e| e.to_string())?;
+        ctx.decode(&mut batch).map_err(|e| e.to_string())?;
+    }
+    Err("Перевод неполный. Разделите реплику на части.".into())
+}
 fn prompt(text: &str, cyberpunk: bool) -> String {
     let hints = if cyberpunk {
         crate::slang::hints(text)
@@ -24,167 +197,6 @@ fn prompt(text: &str, cyberpunk: bool) -> String {
     format!(
         "{prefix}Translate the following text into English. Note that you should only output the translated result without any additional explanation:\n\n{text}"
     )
-}
-
-pub struct Translator {
-    process: Child,
-    base: String,
-    token: String,
-    agent: ureq::Agent,
-}
-impl Drop for Translator {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
-}
-impl Translator {
-    pub fn exited(&mut self) -> bool {
-        !matches!(self.process.try_wait(), Ok(None))
-    }
-
-    pub fn start(root: &Path) -> Result<Self> {
-        let model = root.join("models/translation.gguf");
-        let binary = root.join("runtime").join(if cfg!(windows) {
-            "llama-server.exe"
-        } else {
-            "llama-server"
-        });
-        if !binary.is_file() || !model.is_file() {
-            return Err("Нет переводчика. Запустите setup.cmd рядом с программой.".into());
-        }
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|s| s.local_addr())
-            .map_err(|e| e.to_string())?
-            .port();
-        let token = uuid::Uuid::new_v4().to_string();
-        let mut command = Command::new(binary);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        let threads = super::threads("MT", 4, 6).to_string();
-        let process = command
-            .arg("-m")
-            .arg(model)
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--api-key",
-                &token,
-                "-ngl",
-                "0",
-                "-c",
-                "2048",
-                "-np",
-                "1",
-                "-t",
-                &threads,
-                "-tb",
-                &threads,
-                "--no-webui",
-                "--alias",
-                "hy-mt",
-                "--jinja",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Ошибка запуска llama-server: {e}"))?;
-        let agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build()
-            .into();
-        let mut server = Self {
-            process,
-            base: format!("http://127.0.0.1:{port}"),
-            token,
-            agent,
-        };
-        let now = Instant::now();
-        while now.elapsed() < Duration::from_secs(60) {
-            if server
-                .process
-                .try_wait()
-                .map_err(|e| e.to_string())?
-                .is_some()
-            {
-                return Err(
-                    "llama-server завершился. Проверьте библиотеки runtime и файл GGUF.".into(),
-                );
-            }
-            if server
-                .agent
-                .get(format!("{}/health", server.base))
-                .header("Authorization", format!("Bearer {}", server.token))
-                .call()
-                .is_ok()
-            {
-                return Ok(server);
-            }
-            sleep(Duration::from_millis(100));
-        }
-        Err("Истекло время запуска переводчика".into())
-    }
-    pub fn translate(
-        &self,
-        ru: &str,
-        cyberpunk: bool,
-        emit: impl FnMut(&str) -> Result<()>,
-    ) -> Result<String> {
-        let body = json!({"model":"hy-mt","messages":[{"role":"user","content":prompt(ru,cyberpunk)}],
-            "temperature":0.0,"max_tokens":384,"stream":true,"cache_prompt":true});
-        let mut response = self
-            .agent
-            .post(format!("{}/v1/chat/completions", self.base))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .send_json(&body)
-            .map_err(|e| format!("Ошибка локального перевода: {e}"))?;
-        read_stream(BufReader::new(response.body_mut().as_reader()), emit)
-    }
-}
-
-// llama-server emits one JSON object per SSE data line. Never flush an
-// unfinished tail on EOF, cancellation, a server error or a token limit.
-fn read_stream(reader: impl BufRead, mut emit: impl FnMut(&str) -> Result<()>) -> Result<String> {
-    let mut text = String::new();
-    let mut sent = 0;
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("Ошибка потока перевода: {e}"))?;
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        if data.trim() == "[DONE]" {
-            break;
-        }
-        let event: Value = serde_json::from_str(data).map_err(|_| "Ошибка ответа переводчика")?;
-        if event.get("error").is_some() {
-            return Err("Ошибка локального перевода".into());
-        }
-        let choice = &event["choices"][0];
-        if let Some(delta) = choice["delta"]["content"].as_str() {
-            text.push_str(delta);
-        }
-        if text.contains('\0') || text.chars().count() > 900 {
-            return Err("Слишком длинный перевод".into());
-        }
-        if let Some(reason) = choice["finish_reason"].as_str() {
-            if reason != "stop" {
-                break;
-            }
-            super::validate(&text, 900)?;
-            flush(&text[sent..], &mut emit)?;
-            return Ok(text.trim().to_owned());
-        }
-        sent += sentences(&text[sent..], &mut emit)?;
-    }
-    Err("Перевод неполный. Разделите реплику на части.".into())
 }
 
 fn flush(text: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
@@ -238,28 +250,11 @@ mod tests {
     #[test]
     fn streams_sentences_and_keeps_decimals_and_titles() {
         let mut parts = Vec::new();
-        let data = concat!(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"Dr. V paid 2.\"}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"50 eddies! Wait\"}}]}\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\".\"},\"finish_reason\":\"stop\"}]}\n",
-            "data: [DONE]\n"
-        );
-        let en = read_stream(data.as_bytes(), |part| {
-            parts.push(part.to_string());
+        replay("Dr. V paid 2.50 eddies! Wait.", |p| {
+            parts.push(p.to_owned());
             Ok(())
         })
         .unwrap();
-        assert_eq!(en, "Dr. V paid 2.50 eddies! Wait.");
         assert_eq!(parts, ["Dr. V paid 2.50 eddies!", "Wait."]);
-    }
-
-    #[test]
-    fn rejects_truncated_translation() {
-        for stop in ["length", "content_filter"] {
-            let item = json!({"delta":{"content":"Half"},"finish_reason":stop});
-            let data = format!("data: {{\"choices\":[{item}]}}\n");
-            assert!(read_stream(data.as_bytes(), |_| panic!()).is_err());
-        }
-        assert!(read_stream(&b"data: [DONE]\n"[..], |_| panic!()).is_err());
     }
 }

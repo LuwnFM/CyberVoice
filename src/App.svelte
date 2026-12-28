@@ -124,7 +124,7 @@
     </header>
     {#if page===0}
       <section>
-        <div class="section-title"><h2>Горячие клавиши</h2>{@render toggle('enabled','Глобальные горячие клавиши')}</div>
+        <div class="section-title"><h2>Горячие клавиши</h2>{@render toggle('enabled','Только в Cyberpunk 2077')}</div>
         {#each [0,1,2,3] as i}{@render binding(i)}{/each}
       </section>
       <section>
@@ -176,7 +176,7 @@
       {#if last}<p class="report">{last}</p>{/if}
     {/if}
     <footer>
-      <span class={{error}} role="status">{error||(editing>=0?'Нажмите клавишу или сочетание · Esc для отмены':note || (page===0?'Нажмите на клавишу, чтобы изменить её.':'Изменения сохраняются автоматически.'))}</span>
+      <span class={{error}} role="status">{error||(editing>=0?'Нажмите клавишу или сочетание · Esc для отмены':note || (page===0?'Вне игры и при вводе текста бинды не срабатывают.':'Изменения сохраняются автоматически.'))}</span>
       {#if page===0}<button class="flat" disabled={saving||editing>=0} onclick={()=>save({binds:defaults.binds})}><Icon name="reset" size={15}/>Сбросить клавиши</button>{/if}
     </footer>
   </div>

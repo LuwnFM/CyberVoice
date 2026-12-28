@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::SeqCst},
 };
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Settings {
@@ -25,43 +25,83 @@ pub struct Settings {
 pub struct Desktop {
     pub settings: Mutex<Option<Settings>>,
     game: AtomicUsize,
+    active: Mutex<Option<[Bind; 4]>>,
 }
 
-fn register(handle: &AppHandle, settings: &Settings) -> Result<()> {
-    let mut keys = Vec::new();
-    for code in &settings.binds {
-        let shortcut = code
-            .parse::<Shortcut>()
-            .map_err(|_| format!("Неизвестная клавиша {code}"))?;
-        if keys.contains(&shortcut) {
-            return Err("Для каждой команды нужна своя клавиша".into());
-        }
-        keys.push(shortcut);
+#[derive(Clone, Copy, PartialEq)]
+struct Bind {
+    vk: u16,
+    mods: u8,
+}
+fn bind(code: &str) -> Result<Bind> {
+    let mut parts = code.split('+');
+    let key = parts.next_back().unwrap_or("");
+    let mut mods = 0;
+    for part in parts {
+        mods |= match part {
+            "Ctrl" => 1,
+            "Alt" => 2,
+            "Shift" => 4,
+            _ => return Err("Проверьте сочетание".into()),
+        };
     }
-    radio::virtual_key(&settings.binds[4])?;
-    if !settings.enabled {
-        return Ok(());
-    }
-    for (i, action) in ["text", "record", "confirm", "stop"]
-        .into_iter()
-        .enumerate()
-    {
-        handle
-            .global_shortcut()
-            .on_shortcut(keys[i], move |app, _, event| {
-                let pressed = event.state == ShortcutState::Pressed;
-                if pressed || action == "record" {
-                    if action == "stop" {
-                        app.state::<App>().stop();
-                    }
-                    let _ = app.emit_to("overlay", "action", (action, pressed));
+    let vk = match key {
+        "Insert" => VK_INSERT,
+        "Home" => VK_HOME,
+        "End" => VK_END,
+        "Delete" => VK_DELETE,
+        "PageUp" => VK_PRIOR,
+        "PageDown" => VK_NEXT,
+        "ArrowUp" => VK_UP,
+        "ArrowDown" => VK_DOWN,
+        "ArrowLeft" => VK_LEFT,
+        "ArrowRight" => VK_RIGHT,
+        _ => radio::virtual_key(key)?,
+    };
+    Ok(Bind { vk, mods })
+}
+
+fn down(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+
+pub fn watch(handle: AppHandle) {
+    std::thread::spawn(move || {
+        let mut state = crate::keys::Edges::default();
+        let mut old = None;
+        loop {
+            let keys = *handle.state::<Desktop>().active.lock().unwrap();
+            let game = keys.and_then(|_| radio::foreground_game());
+            let mut fire = |name: &str, pressed: bool| {
+                if pressed && (game.is_none() || radio::foreground_game() != game) {
+                    return;
                 }
-            })
-            .map_err(|_| format!("Клавиша {} занята другой программой", settings.binds[i]))?;
-    }
-    Ok(())
+                if name == "stop" {
+                    handle.state::<App>().stop();
+                }
+                let _ = handle.emit_to("overlay", "action", (name, pressed));
+            };
+            let current = game.zip(keys);
+            if current != old {
+                state.update(None, [false; 4], &mut fire);
+                old = current;
+            }
+            if let Some((_, binds)) = current {
+                let mods = u8::from(down(VK_CONTROL))
+                    | (u8::from(down(VK_MENU)) << 1)
+                    | (u8::from(down(VK_SHIFT)) << 2)
+                    | (u8::from(down(VK_LWIN) || down(VK_RWIN)) << 3);
+                let held = binds.map(|b| down(b.vk));
+                state.update(Some(held), binds.map(|b| b.mods == mods), &mut fire);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(if game.is_some() {
+                8
+            } else {
+                35
+            }));
+        }
+    });
 }
-
 #[tauri::command]
 pub fn options(desk: State<Desktop>) -> Option<Settings> {
     desk.settings.lock().unwrap().clone()
@@ -70,23 +110,18 @@ pub fn options(desk: State<Desktop>) -> Option<Settings> {
 #[tauri::command]
 pub fn configure(handle: AppHandle, desk: State<Desktop>, settings: Settings) -> Result<()> {
     let mut saved = desk.settings.lock().unwrap();
-    let changed = saved
-        .as_ref()
-        .is_none_or(|old| old.enabled != settings.enabled || old.binds != settings.binds);
-    if changed {
-        let keys = handle.global_shortcut();
-        keys.unregister_all().map_err(|e| e.to_string())?;
-        if let Err(message) = register(&handle, &settings) {
-            let _ = keys.unregister_all();
-            if let Some(old) = saved.as_ref() {
-                if register(&handle, old).is_err() {
-                    let _ = keys.unregister_all();
-                    return Err(format!("{message}. Проверьте прежние сочетания."));
-                }
-            }
-            return Err(message);
+    let mut keys = Vec::new();
+    for code in &settings.binds {
+        let key = bind(code)?;
+        if keys.contains(&key) {
+            return Err("Для каждой команды нужна своя клавиша".into());
         }
+        keys.push(key);
     }
+    radio::virtual_key(&settings.binds[4])?;
+    *desk.active.lock().unwrap() = settings
+        .enabled
+        .then_some([keys[0], keys[1], keys[2], keys[3]]);
     *saved = Some(settings.clone());
     drop(saved);
     handle

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -11,12 +11,14 @@ const cmd=readFileSync('setup.cmd','utf8');
 test('the installer and shipped files do not require PowerShell scripts',()=>{
   assert.doesNotMatch(cmd,/powershell|pwsh|\.ps1|executionpolicy|unblock-file/i);
   assert.doesNotMatch(readFileSync('.github/workflows/windows.yml','utf8'),/setup\.ps1/i);
-  assert.equal(cmd.match(/\b[a-f0-9]{64}\b/g)?.length,4);
+  assert.equal(cmd.match(/\b[a-f0-9]{64}\b/g)?.length,3);
+  assert.doesNotMatch(cmd,/tar\.exe|llama\.zip|llama-server/i);
+  assert.match(cmd,/--unpack-model/);
   assert.match(cmd,/--proto "=https" --proto-redir "=https"/);
 });
 
 test('Windows setup handles source, portable, upgrade, offline reuse and corrupt files',
-  {skip:process.platform!=='win32'},t=>{
+  {skip:process.platform!=='win32'||!existsSync('cybervoice.exe')},t=>{
     const temp=mkdtempSync(join(tmpdir(),'cv-test-'));
     t.after(()=>rmSync(temp,{recursive:true,force:true}));
     const root=join(temp,'Игра & голос (1)!');
@@ -49,11 +51,9 @@ test('Windows setup handles source, portable, upgrade, offline reuse and corrupt
         mkdirSync(dirname(file),{recursive:true});
         writeFileSync(file,'fixture');
       }
-      const zip=name==='runtime';
-      const out=join(dist,zip?'llama.zip':name+'.tar.bz2');
-      execFileSync(tar,[zip?'-acf':'-cjf',out,'-C',zip?src:data,zip?'.':name]);
+      const out=join(dist,name+'.tar.bz2');
+      execFileSync(tar,['-cjf',out,'-C',data,name]);
     };
-    bundle('runtime',['llama-server.exe','llama-server-impl.dll','llama.dll','ggml.dll','ggml-base.dll']);
     bundle(tts,['tokens.txt','voices.bin','espeak-ng-data/phondata','model.int8.onnx']);
     bundle(asr,['tokens.txt','bpe.vocab','encoder.int8.onnx','encoder.int8.weights','decoder.int8.onnx','joiner.int8.onnx']);
     writeFileSync(join(dist,'translation.gguf'),'model');
@@ -64,15 +64,16 @@ test('Windows setup handles source, portable, upgrade, offline reuse and corrupt
       .replace('"%stage%\\%~2" "%~1"','"%stage%\\%~2" "'+dest+'/%~2"')
       .replace(/^.*\b[a-f0-9]{64}\b.*$/gm,line=>{
         const file=line.includes('tts-models')?tts+'.tar.bz2':line.includes('asr-models')?asr+'.tar.bz2':
-          line.includes('llama.zip')?'llama.zip':'translation.gguf';
+          'translation.gguf';
         return line.replace(/\b[a-f0-9]{64}\b/,createHash('sha256').update(readFileSync(join(dist,file))).digest('hex'));
       });
     assert.ok(local.includes('file:///'));
     writeFileSync(script,local);
+    copyFileSync('cybervoice.exe',join(root,'cybervoice.exe'));
     run(['-Dev','-TextOnly']);
     assert.ok(existsSync(join(root,'models',tts,'voices.bin')));
     assert.ok(!existsSync(join(root,'models',asr)));
-    writeFileSync(join(root,'cybervoice.exe'),'placeholder');
+
     const archive=join(dist,asr+'.tar.bz2');
     const valid=readFileSync(archive);
     writeFileSync(archive,'bad archive');

@@ -12,7 +12,7 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub(crate) struct Translations {
-    pub server: Option<Translator>,
+    pub translator: Option<Translator>,
     cache: VecDeque<(String, bool, String)>,
 }
 
@@ -30,16 +30,16 @@ impl Translations {
             replay(en, emit)?;
             return Ok(en.clone());
         }
-        if self.server.is_none() {
-            self.server = Some(Translator::start(root)?);
+        if self.translator.is_none() {
+            self.translator = Some(Translator::start(root)?);
         }
-        let server = self.server.as_ref().unwrap();
-        let result = server.translate(ru, slang, emit);
+        let translator = self.translator.as_ref().unwrap();
+        let result = translator.translate(ru, slang, emit);
         if let Ok(en) = &result {
             self.cache.push_front((ru.into(), slang, en.clone()));
             self.cache.truncate(64);
-        } else if self.server.as_mut().unwrap().exited() {
-            self.server = None;
+        } else {
+            self.translator = None;
         }
         result
     }

@@ -9,7 +9,9 @@ use std::time::Instant;
 use tauri::{Emitter, Manager, State};
 
 pub struct App {
-    engine: Arc<Mutex<Engine>>,
+    recognition: Arc<Mutex<Engine>>,
+    translation: Arc<Mutex<Engine>>,
+    speech: Arc<Mutex<Engine>>,
     control: Mutex<Arc<Control>>,
 }
 #[tauri::command]
@@ -68,12 +70,18 @@ enum Task {
 }
 #[tauri::command]
 async fn warmup(app: State<'_, App>, slang: bool) -> Result<()> {
-    let engine = app.engine.clone();
+    let asr = app.recognition.clone();
+    let mt = app.translation.clone();
+    let tts = app.speech.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        engine
-            .lock()
-            .map_err(|_| "Перезапустите приложение")?
-            .warmup_with_slang(slang)
+        std::thread::scope(|scope| {
+            let text = scope.spawn(|| mt.lock().unwrap().translate("Добрый вечер.", false));
+            let voice = scope.spawn(|| tts.lock().unwrap().synthesize("Ready.", 0, 1.0));
+            let input = asr.lock().unwrap().warm_recognition(slang);
+            text.join().map_err(|_| "Ошибка перевода")??;
+            voice.join().map_err(|_| "Ошибка синтеза")??;
+            input
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -98,7 +106,11 @@ async fn process(
     } else {
         None
     };
-    let engine = app.engine.clone();
+    let engine = match &task {
+        Task::Record { .. } => app.recognition.clone(),
+        Task::Translate { .. } => app.translation.clone(),
+        _ => app.speech.clone(),
+    };
     tauri::async_runtime::spawn_blocking(move || {
         job.check()?;
         let locked = || {
@@ -183,9 +195,9 @@ pub fn run() {
             .to_owned()
     };
     tauri::Builder::default()
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(Desktop::default())
         .setup(|app| {
+            windows::watch(app.handle().clone());
             if let Some(w) = app.get_webview_window("overlay") {
                 windows::restore_position(&w);
             }
@@ -204,7 +216,9 @@ pub fn run() {
             }
         })
         .manage(App {
-            engine: Arc::new(Mutex::new(Engine::new(root))),
+            recognition: Arc::new(Mutex::new(Engine::new(root.clone()))),
+            translation: Arc::new(Mutex::new(Engine::new(root.clone()))),
+            speech: Arc::new(Mutex::new(Engine::new(root))),
             control: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
@@ -224,10 +238,6 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 let state = handle.state::<App>();
                 state.stop();
-                // Tauri may exit without dropping managed state. Reap llama-server.
-                if let Ok(mut engine) = state.engine.lock() {
-                    *engine = Engine::new(Default::default());
-                }
             }
         });
 }

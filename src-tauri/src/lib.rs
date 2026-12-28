@@ -1,3 +1,5 @@
+mod unpack;
+pub use unpack::unpack_model;
 mod pipeline;
 mod slang;
 mod translation;
@@ -58,6 +60,10 @@ impl Engine {
     pub fn warmup_with_slang(&mut self, slang: bool) -> Result<()> {
         self.translate("Добрый вечер.", false)?;
         self.synthesize("Ready.", 0, 1.0)?;
+        self.warm_recognition(slang)
+    }
+
+    pub fn warm_recognition(&mut self, slang: bool) -> Result<()> {
         if self.root.join("models").join(ASR).is_dir() {
             self.load_asr(slang)?;
             // Exercise the decoder without opening a device or keeping audio.
@@ -224,7 +230,7 @@ mod tests {
         assert!(engine.synthesize("ab\0cd", 0, 1.0).is_err());
         assert!(engine.synthesize("Привет", 0, 1.0).is_err());
         assert!(
-            engine.mt.server.is_none()
+            engine.mt.translator.is_none()
                 && engine.voice.model.is_none()
                 && engine.recognizer.is_none()
         );
