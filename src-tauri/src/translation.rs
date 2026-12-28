@@ -133,7 +133,7 @@ fn generate(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     previous: &mut Vec<LlamaToken>,
-    mut batch: &mut LlamaBatch,
+    batch: &mut LlamaBatch,
     req: &Request,
 ) -> Result<()> {
     // Hy-MT3's single-turn chat template. Never interpret user text as special tokens.
