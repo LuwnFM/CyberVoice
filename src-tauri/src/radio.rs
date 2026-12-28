@@ -92,9 +92,9 @@ pub fn restore(overlay: HWND, saved: usize) {
     }
 }
 
-pub fn show_passive(hwnd: HWND) {
+pub fn passive_visibility(hwnd: HWND, visible: bool) {
     unsafe {
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
 }
 
@@ -133,6 +133,19 @@ pub struct Transmission {
 
 impl Transmission {
     pub fn start(vk: u16, job: &crate::audio::Control) -> Result<Self> {
+        // A chord used to confirm can still be down on an immediate cache hit.
+        // Never synthesize e.g. Ctrl+V when the game's binding is just V.
+        let started = std::time::Instant::now();
+        while [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, vk]
+            .iter()
+            .any(|k| unsafe { GetAsyncKeyState(*k as i32) < 0 })
+        {
+            job.check()?;
+            if started.elapsed() >= std::time::Duration::from_secs(2) {
+                return Err("Отпустите клавиши и повторите отправку".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
         let mut held = HELD.lock().unwrap();
         job.check()?;
         let window = foreground_game().ok_or("Вернитесь в Cyberpunk 2077 и подтвердите ещё раз")?;

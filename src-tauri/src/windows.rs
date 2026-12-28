@@ -137,9 +137,14 @@ pub fn panel(handle: AppHandle, desk: State<Desktop>, action: &str) -> Result<()
             } else if !w.is_focused().unwrap_or(false) {
                 desk.game.store(0, SeqCst);
             }
-            radio::show_passive(hwnd);
             if action == "text" {
+                // Tao only focuses a window if its own VISIBLE flag is set.
+                w.show().map_err(|e| e.to_string())?;
                 w.set_focus().map_err(|e| e.to_string())?;
+                w.as_ref().set_focus().map_err(|e| e.to_string())?;
+            } else {
+                // Dictation must not steal focus or keyboard input from the game.
+                radio::passive_visibility(hwnd, true);
             }
         }
         "return" | "hide" => {
@@ -147,6 +152,8 @@ pub fn panel(handle: AppHandle, desk: State<Desktop>, action: &str) -> Result<()
             radio::restore(hwnd, desk.game.load(SeqCst));
             if action == "hide" {
                 w.hide().map_err(|e| e.to_string())?;
+                // A passive show bypasses Tao, for which hide may be a no-op.
+                radio::passive_visibility(hwnd, false);
             }
         }
         "center" => {
