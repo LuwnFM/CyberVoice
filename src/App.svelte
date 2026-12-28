@@ -6,14 +6,36 @@
   import {defaults,commands,capture,display} from './bindings.js';
   import {createPreview} from './preview.js';
 
-  const pages = [['keyboard','Управление'],['audio','Звук и речь'],['overlay','Оверлей']];
+  import {performancePrefs,initialVoice} from './performance.js';
+  const pages = [['keyboard','Управление'],['audio','Звук и речь'],['overlay','Оверлей'],['settings','Ресурсы']];
   let prefs = $state(structuredClone(defaults));
   let page = $state(0), editing = $state(-1), saving = $state(false);
   let error = $state(''), note = $state(''), model = $state('Прогрев моделей');
   let inputs = $state([]), outputs = $state([]), last = $state(null);
   let previewState = $state({previewing:false,error:''});
   const preview = createPreview(invoke, patch => Object.assign(previewState, patch));
-  let backend = $state('CPU');
+  let backend = $state('CPU'), available = $state(false), gpu = $state({});
+  let voices = $state([]), hasPhonon = $state(false);
+  let perf = $state(performancePrefs()), applied = $state('');
+  const pending = $derived(applied !== JSON.stringify(perf));
+  function storePerf(change) {
+    const next=performancePrefs({...perf,...change});
+    try {
+      localStorage.setItem('voice-performance',JSON.stringify(next));
+      perf=next;
+      error='';
+    } catch(e) {error=String(e);}
+  }
+  async function refreshBackend() {
+    try {
+      const current=await invoke('backend');
+      available=current.available;
+      voices=current.names ?? [];
+      hasPhonon=current.phonon===true;
+      gpu=current.status;
+      backend=gpu.layers>0?'CPU+GPU':'CPU';
+    } catch(e) {error=String(e);}
+  }
   const barHeight=i=>2+Math.abs(Math.sin(i*1.9))* (5+36*Math.exp(-((i-17)**2)/35)+18*Math.exp(-((i-31)**2)/24));
   let timer;
   function show(s) {
@@ -67,25 +89,31 @@
     }catch(e){error=String(e);}
   }
   onMount(()=>{
+    let savedVoice;
     try {
       const stored=JSON.parse(localStorage.getItem('voice-config') || localStorage.getItem('sound') || '{}');
+      savedVoice=stored.voice;
       for(const k of Object.keys(defaults)) if(k!=='binds' && typeof stored[k]===typeof defaults[k]) prefs[k]=stored[k];
       if(Array.isArray(stored.binds)&&stored.binds.length===5&&stored.binds.every(k=>typeof k==='string')) prefs.binds=stored.binds;
     }catch{}
-    save({},'').then(async()=>{
+    try {perf=performancePrefs(JSON.parse(localStorage.getItem('voice-performance')));} catch{}
+    applied=JSON.stringify(perf);
+    refreshBackend().then(async()=>{
+      prefs.voice=initialVoice(savedVoice,hasPhonon,voices.length);
+      await save({},'');
       if(error){
         const reason=error;
         await save({enabled:false},'');
         error=reason+' Горячие клавиши выключены.';
       }
       refresh();
-    });
-    invoke('warmup',{slang:prefs.slang})
-      .then(()=>{model='Модели готовы';})
-      .catch(e=>{model='Проверьте модели'; error=String(e);})
-      .finally(()=>invoke('backend').then(v=>{if(v)backend=v;}).catch(()=>{}));
+      await invoke('warmup',{slang:prefs.slang,gpu:{mode:perf.mode,budget:perf.budget},ttsThreads:perf.threads,voiceId:prefs.voice,speed:prefs.speed});
+      model='Модели готовы';
+    }).catch(e=>{model='Проверьте модели'; error=String(e);})
+      .finally(refreshBackend);
+    const poll=setInterval(()=>{if(!document.hidden && backend!=='CPU')refreshBackend();},2000);
     const result=listen('report',e=>last=e.payload);
-    return ()=>{clearTimeout(timer);result.then(off=>off());};
+    return ()=>{clearInterval(poll);clearTimeout(timer);result.then(off=>off());};
   });
 </script>
 <svelte:window onkeydown={bind} onblur={()=>{if(editing>=0&&!saving)save({},'');}}/>
@@ -123,11 +151,11 @@
       <div class="statusline"><i class={{warn:model!=='Модели готовы'}}></i>{model}</div>
       <div class="fine">Локально · {backend}</div>
     </div>
-    <div class="credit">LuwnFM <span>0.1.2</span></div>
+    <div class="credit">LuwnFM <span>0.1.3</span></div>
   </aside>
   <div class="content">
     <header>
-      <h1>{pages[page][1]}</h1>
+      <h1>{page===3?'Производительность':pages[page][1]}</h1>
       <button class="primary" disabled={editing>=0||saving} onclick={()=>panel('open')}><Icon name="open" size={16}/>Открыть оверлей</button>
     </header>
     {#if page===0}
@@ -160,16 +188,50 @@
             <Icon name={previewState.previewing?'stop':'play'} size={15}/>{previewState.previewing?'Остановить':'Прослушать'}
           </button>
         </div>
-        <label class="line"><Icon name="audio"/>Голос Kokoro
+        <label class="line"><Icon name="audio"/>{prefs.voice>=100?'Голос Phonon':'Голос Kokoro'}
           <select value={prefs.voice} disabled={saving} onchange={e=>save({voice:Number(e.currentTarget.value)})}>
-            {#each Array(11) as _,i}<option value={i}>Голос {i+1}</option>{/each}
+            <optgroup label="Phonon · потоковая речь">
+              {#each voices as name,i}<option value={100+i} disabled={!hasPhonon}>Phonon · {i===0?'Основной':name}{hasPhonon?'':' (setup.cmd)'}</option>{/each}
+            </optgroup>
+            <optgroup label="Kokoro">
+              {#each Array(11) as _,i}<option value={i}>Kokoro · Голос {i+1}</option>{/each}
+            </optgroup>
           </select>
         </label>
-        <label class="line"><Icon name="arrow"/>Темп · {prefs.speed.toFixed(2)}×
+        <label class="line"><Icon name="arrow"/>Темп · {prefs.voice>=100?'≈':''}{prefs.speed.toFixed(2)}×
           <input type="range" min="0.75" max="1.35" step="0.05" value={prefs.speed}
             oninput={e=>{prefs.speed=Number(e.currentTarget.value);preview.invalidate();}} onchange={()=>save({speed:prefs.speed})}/>
         </label>
         <div class="line"><Icon name="type"/>Сленг Cyberpunk · диктовка и перевод {@render toggle('slang','Сленг Cyberpunk')}</div>
+      </section>
+    {:else if page===3}
+      <section>
+        <div class="section-title"><h2>Вычисления</h2><button class="flat" onclick={refreshBackend}><Icon name="reset" size={15}/>Обновить</button></div>
+        <label class="line"><Icon name="type"/>Перевод Hy-MT3
+          <select value={perf.mode} onchange={e=>storePerf({mode:e.currentTarget.value})}>
+            <option value="cpu">CPU</option>
+            <option disabled={!available} value="auto">Авто · эксперимент</option>
+            <option disabled={!available} value="gpu">GPU · эксперимент</option>
+          </select>
+        </label>
+        <label class="line"><Icon name="arrow"/>VRAM · {perf.budget} МиБ
+          <input type="range" min="256" max="1024" step="64" value={perf.budget} disabled={perf.mode==='cpu'||!available}
+            oninput={e=>storePerf({budget:Number(e.currentTarget.value)})}/>
+        </label>
+        <label class="line"><Icon name="audio"/>Потоки озвучки
+          <select value={perf.threads??0} onchange={e=>storePerf({threads:Number(e.currentTarget.value)})}>
+            <option value={0}>CPU · по умолчанию</option>
+            {#each [1,2,3,4] as n}<option value={n}>CPU · {n} {n===1?'поток':'потока'}</option>{/each}
+          </select>
+        </label>
+        <p class="explain">{available?'Бюджет расчётный. Пиковое потребление может быть выше. Авто оставляет больше памяти для игры.':'Для ускорения перевода нужна сборка CUDA. В этой сборке доступен CPU.'}</p>
+      </section>
+      <section>
+        <div class="section-title"><h2>Сейчас</h2><span class="fine">{backend}</span></div>
+        <p class="explain">Hy-MT3 · {gpu.layers ? gpu.device+' · слоёв на GPU '+gpu.layers : 'CPU'}<br/>
+          Parakeet и {prefs.voice>=100?'Phonon':'Kokoro'} · CPU
+          {#if gpu.layers}<br/>VRAM перевода · {gpu.used??'—'} МиБ · пик {gpu.peak??'—'} МиБ · оценка {gpu.estimate} МиБ{/if}
+          {#if gpu.reason}<br/>{gpu.reason}{/if}</p>
       </section>
     {:else}
       <section>
@@ -188,7 +250,7 @@
       {#if last}<p class="report">{last}</p>{/if}
     {/if}
     <footer>
-      <span class={{error:error||previewState.error}} role="status">{error||previewState.error||(editing>=0?'Нажмите клавишу или сочетание · Esc для отмены':note || (page===0?'Вне игры и при вводе текста бинды не срабатывают.':'Изменения сохраняются автоматически.'))}</span>
+      <span class={{error:error||previewState.error}} role="status">{error||previewState.error||(page===3?(pending?'Настройки сохранены. Перезапустите CyberVoice для применения.':'Изменения вступят в силу после перезапуска CyberVoice.'):editing>=0?'Нажмите клавишу или сочетание · Esc для отмены':note || (page===0?'Вне игры и при вводе текста бинды не срабатывают.':'Изменения сохраняются автоматически.'))}</span>
       {#if page===0}<button class="flat" disabled={saving||editing>=0} onclick={()=>save({binds:defaults.binds})}><Icon name="reset" size={15}/>Сбросить клавиши</button>{/if}
     </footer>
   </div>

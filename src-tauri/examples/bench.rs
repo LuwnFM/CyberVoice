@@ -1,60 +1,127 @@
-// Hardware benchmark: replays a fixed corpus through the local models and
-// prints one TSV line per repetition. Never opens an audio device, so the
-// numbers are pure model latency. Run from the repository root so the models
-// folder is found.
-//
-//   cargo run --release --locked --example bench -- 5
-use cybervoice::{Engine, Result};
-use std::sync::{Arc, mpsc};
-use std::time::Instant;
+// The same preparation/confirmation path as the desktop, without opening WASAPI.
+use cybervoice::{Engine, Prepared, Result, gpu};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct Phrase {
     ru: String,
-    #[serde(default)]
     terms: Vec<String>,
 }
 
 fn main() -> Result<()> {
-    let reps: usize = std::env::args()
-        .nth(1)
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(5)
-        .clamp(1, 50);
+    let args: Vec<_> = std::env::args().skip(1).collect();
     let corpus: Vec<Phrase> =
         serde_json::from_str(include_str!("../../tests/corpus.json")).map_err(|e| e.to_string())?;
-
-    let mut engine = Engine::new(std::env::current_dir().map_err(|e| e.to_string())?);
-    let load = Instant::now();
-    engine.warmup()?;
-    eprintln!("warmup_ms\t{}", load.elapsed().as_millis());
-    eprintln!("backend\t{}", cybervoice::gpu::label());
-    eprintln!("case\trep\tmt_ms\ttts_ms\tfirst_ms\tcached");
-
-    for rep in 0..reps {
-        for (i, phrase) in corpus.iter().enumerate() {
-            let t0 = Instant::now();
-            let en = engine.translate(&phrase.ru, true)?;
-            let mt_ms = t0.elapsed().as_millis() as u64;
-            let t1 = Instant::now();
-            let (tx, rx) = mpsc::channel();
-            let reader = std::thread::spawn(move || {
-                let mut first = None;
-                for chunk in rx {
-                    let chunk: cybervoice::Chunk = chunk;
-                    if chunk.samples.iter().any(|s| s.abs() > 0.003) {
-                        first.get_or_insert_with(|| t1.elapsed().as_millis() as u64);
-                    }
+    if args.iter().any(|a| a == "--check") {
+        assert_eq!(corpus.len(), 20);
+        println!("CyberVoice {} OK", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.first().is_some_and(|s| s == "--voices") {
+        let root = std::env::current_dir().map_err(|e| e.to_string())?;
+        let mut engine = Engine::new(root);
+        for (i, name) in cybervoice::phonon::NAMES.iter().enumerate() {
+            let voice = cybervoice::phonon::FIRST + i as i32;
+            for speed in [1.0, 0.75, 1.35] {
+                let (rate, pcm) =
+                    engine.synthesize("Hey, choom. I've got a job for you.", voice, speed)?;
+                if rate != 24000 || !pcm.iter().any(|x| x.abs() > 0.003) {
+                    return Err(format!("Invalid PCM for {name}"));
                 }
-                first.unwrap_or(0)
-            });
-            let metrics = engine.render(&en, None, 0, 1., tx, Arc::default())?;
-            let first = reader.join().map_err(|_| "reader".to_owned())?;
-            println!(
-                "{}\t{}\t{}\t{}\t{}\t{}",
-                i, rep, mt_ms, metrics.tts_ms, first, metrics.cached
-            );
+                println!("{name} x{speed} OK");
+            }
+        }
+        return Ok(());
+    }
+    let reps = args
+        .first()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 50);
+    let mode = match args.get(1).map(String::as_str) {
+        Some("gpu") => gpu::Mode::Gpu,
+        Some("auto") => gpu::Mode::Auto,
+        Some("cpu") | None => gpu::Mode::Cpu,
+        _ => return Err("Use cpu, auto or gpu".into()),
+    };
+    let budget = args
+        .get(2)
+        .map(|s| s.parse::<u64>())
+        .transpose()
+        .map_err(|_| "Invalid budget")?
+        .unwrap_or(768);
+    let voice = match args.get(3).map(String::as_str) {
+        Some("phonon") => cybervoice::phonon::FIRST,
+        Some("kokoro") | None => 0,
+        _ => return Err("Use phonon or kokoro".into()),
+    };
+    let tts = if voice == 0 { "kokoro" } else { "phonon" };
+    let settings = gpu::Settings { mode, budget }.validate()?;
+    let root = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut engine = Engine::new(root.clone());
+    let load = Instant::now();
+    engine.configure_gpu(settings)?;
+    engine.translate("Добрый вечер.", false)?;
+    engine.prepare("Ready.", voice, 1.)?;
+    let warmup = load.elapsed().as_millis();
+    eprintln!("warmup_ms\t{warmup}");
+    eprintln!("backend\t{}", gpu::label());
+    let engine = Arc::new(Mutex::new(engine));
+    let mut rows = Vec::new();
+    let mut times = Vec::new();
+    for rep in 0..reps {
+        for (i, p) in corpus.iter().enumerate() {
+            let mut session = engine.lock().map_err(|_| "engine")?;
+            session.clear_phrase_cache();
+            let start = Instant::now();
+            let en = session.translate(&p.ru, true)?;
+            let mt = start.elapsed().as_millis();
+            drop(session);
+            let start = Instant::now();
+            let line = Prepared::start(engine.clone(), &en, voice, 1.)?;
+            let mut first = None;
+            let mut chunks = 0;
+            for chunk in &line.audio {
+                chunks += 1;
+                if chunk.samples.iter().any(|s| s.abs() > 0.003) {
+                    first.get_or_insert(start.elapsed().as_millis());
+                }
+            }
+            let m = line.completion.result()?;
+            let first = first.ok_or("Silent output")?;
+            if m.cached {
+                return Err("Unexpected cache hit".into());
+            }
+            println!("{i}\t{rep}\t{mt}\t{}\t{first}\tfalse", m.tts_ms);
+            times.push(first);
+            rows.push(json!({"case":i,"rep":rep,"ru":p.ru,"terms":p.terms,"en":en,"mt_ms":mt,"first_pcm_ms":first,"tts_ms":m.tts_ms,"chunks":chunks,"backend":gpu::label(),"gpu":gpu::status()}));
         }
     }
+    times.sort_unstable();
+    let median = (times[(times.len() - 1) / 2] + times[times.len() / 2]) as f64 / 2.0;
+    let p95 = times[(times.len() * 95).div_ceil(100) - 1];
+    let result = json!({"tts":tts,"version":env!("CARGO_PKG_VERSION"),"warmup_ms":warmup,"requested":settings,"first_pcm_median_ms":median,"first_pcm_p95_ms":p95,"results":rows});
+    let mut md = format!(
+        "# CyberVoice {} · {tts}\n\nДо первого PCM после перевода, без WASAPI и PTT. Прогрев {warmup} мс. Медиана {median} мс, P95 {p95} мс. Кэш фраз очищен перед каждой попыткой.\n\n|Реплика|Режим|Перевод, мс|Первый PCM, мс|Весь синтез, мс|\n|---|---|---:|---:|---:|\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    for row in &rows {
+        md.push_str(&format!(
+            "|{}|{}|{}|{}|{}|\n",
+            row["ru"].as_str().unwrap_or(""),
+            row["backend"].as_str().unwrap_or(""),
+            row["mt_ms"],
+            row["first_pcm_ms"],
+            row["tts_ms"]
+        ));
+    }
+    std::fs::write(root.join("benchmark-results.json"), result.to_string())
+        .map_err(|e| e.to_string())?;
+    std::fs::write(root.join("benchmark-results.md"), md).map_err(|e| e.to_string())?;
     Ok(())
 }

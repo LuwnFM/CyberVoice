@@ -7,13 +7,27 @@
   import Icon from './Icon.svelte';
   let prefs = $state(structuredClone(defaults));
   let view = $state({phase:'idle',ru:'',en:'',elapsed:'',stats:null,error:''});
-  let input;
+  let input, prepareTimer;
+  function discard() {
+    clearTimeout(prepareTimer);
+    invoke('discard_audio').catch(()=>{});
+  }
+  function edited() {
+    sent=false;
+    view.error='';
+    discard();
+    prepareTimer=setTimeout(()=>{
+      if(open&&!busy&&view.en.trim()) {
+        invoke('process',{task:{kind:'prepare',text:view.en.trim(),voice:prefs.voice,speed:prefs.speed}}).catch(()=>{});
+      }
+    },350);
+  }
   let held='', open=$state(false), pending=$state(false), sent=$state(false);
   let busy=$derived(view.phase!=='idle'||pending);
   const flow=createFlow(invoke,patch=>Object.assign(view,patch));
   const states={recording:'Запись',recognizing:'Распознавание',translating:'Перевод',preparing:'Подготовка звука',speaking:'Озвучка',stopping:'Остановка'};
   const panel=action=>invoke('panel',{action});
-  function clearEnglish() {view.en='';view.stats=null;view.elapsed='';view.error='';sent=false;}
+  function clearEnglish() {discard();view.en='';view.stats=null;view.elapsed='';view.error='';sent=false;}
   function snapshot() {return {...prefs,ru:view.ru.trim(),en:view.en.trim()};}
   async function record(source) {
     if(busy||held) return;
@@ -32,6 +46,7 @@
   }
   async function execute(kind) {
     if(!open || busy || !(kind==='confirm'?view.en:view.ru).trim())return;
+    clearTimeout(prepareTimer);
     pending=true;
     try {
       await panel('return');
@@ -41,8 +56,9 @@
       const ok=await flow.run(kind,snapshot());
       if(ok&&open&&kind==='confirm') {
         sent=true;
-        const ms=view.stats?.tts_ms;
-        invoke('report',{text:'После подтверждения до звука '+view.elapsed+' с · Синтез '+ms+' мс'+(view.stats?.cached?' · Из кеша':'')}).catch(()=>{});
+        const m=view.stats;
+        const text='До звука '+view.elapsed+' с · Ожидание PCM '+m.pcm+' мс · PTT '+m.radio+' мс · Синтез '+m.tts_ms+' мс · Очередь '+m.queue_ms+' мс'+(m.cached?' · Из кеша':m.prestarted?' · Подготовлено заранее':'');
+        invoke('report',{text}).catch(()=>{});
         if(prefs.hide) await hide();
       }
     } finally {pending=false;}
@@ -67,7 +83,11 @@
   }
   onMount(()=>{
     const subs=[
-      listen('settings',e=>prefs=e.payload),
+      listen('settings',e=>{
+        const changed=prefs.voice!==e.payload.voice||prefs.speed!==e.payload.speed;
+        prefs=e.payload;
+        if(changed&&open&&!busy&&view.en.trim()&&!sent)edited();
+      }),
       listen('action',e=>action(e.payload).catch(err=>view.error=String(err))),
       listen('onset',e=>flow.onset(e.payload))
     ];
@@ -98,7 +118,7 @@
   </div>
   <div class="field english">
     <label for="en">EN</label>
-    <textarea id="en" lang="en" bind:value={view.en} maxlength="900" readonly={busy||!view.ru.trim()} oninput={()=>{sent=false;view.error='';}} placeholder="Здесь появится перевод"></textarea>
+    <textarea id="en" lang="en" bind:value={view.en} maxlength="900" readonly={busy||!view.ru.trim()} oninput={edited} placeholder="Здесь появится перевод"></textarea>
   </div>
   <footer>
     <div role="status" class={{error:view.error}} title={view.error}>

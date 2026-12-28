@@ -17,7 +17,30 @@ pub(crate) const TTS_REV: u32 = 1;
 #[derive(Default)]
 pub(crate) struct Translations {
     pub translator: Option<Translator>,
+    pub worker: Option<crate::gpu::Worker>,
     cache: VecDeque<(String, bool, String)>,
+}
+
+impl crate::Engine {
+    // Configure only a fresh engine. Switching the backend requires a restart.
+    pub fn configure_gpu(&mut self, settings: crate::gpu::Settings) -> Result<()> {
+        settings.validate()?;
+        if self.mt.translator.is_some() || self.mt.worker.is_some() {
+            return Err("Перезапустите CyberVoice".into());
+        }
+        if settings.mode != crate::gpu::Mode::Cpu {
+            match crate::gpu::Worker::start(&self.root, settings) {
+                Ok(worker) => self.mt.worker = Some(worker),
+                Err(reason) => crate::gpu::fallback(reason),
+            }
+        }
+        Ok(())
+    }
+    pub fn clear_phrase_cache(&mut self) {
+        self.mt.cache.clear();
+        self.voice.cache.clear();
+        self.voice.samples = 0;
+    }
 }
 
 impl Translations {
@@ -37,6 +60,26 @@ impl Translations {
         if let Some((_, _, en)) = self.cache.iter().find(|(t, s, _)| t == ru && *s == slang) {
             replay(en, emit)?;
             return Ok(en.clone());
+        }
+        // The helper never sends audio. We can safely retry the same text on
+        // CPU once, provided we have not forwarded any of its output yet.
+        if let Some(worker) = self.worker.as_mut() {
+            let result = worker.translate(ru, slang, &cancel);
+            if cancel.load(SeqCst) {
+                return Err("Отменено".into());
+            }
+            match result {
+                Ok(en) => {
+                    replay(&en, emit)?;
+                    self.cache.push_front((ru.into(), slang, en.clone()));
+                    self.cache.truncate(64);
+                    return Ok(en);
+                }
+                Err(reason) => {
+                    self.worker = None;
+                    crate::gpu::fallback(reason);
+                }
+            }
         }
         if self.translator.is_none() {
             self.translator = Some(Translator::start(root)?);
@@ -76,7 +119,9 @@ struct Recording {
 
 #[derive(Default)]
 pub(crate) struct Voice {
+    pub threads: Option<i32>,
     pub model: Option<OfflineTts>,
+    pub phonon: Option<crate::phonon::Speaker>,
     cache: VecDeque<Recording>,
     samples: usize,
 }
@@ -113,6 +158,21 @@ impl Voice {
         {
             sink.output.send(hit.audio.clone()).map_err(|_| "Стоп")?;
             return Ok(true);
+        }
+        if voice >= crate::phonon::FIRST {
+            if self.phonon.is_none() {
+                let threads = self.threads.unwrap_or_else(|| crate::threads("TTS", 4, 4));
+                self.phonon = Some(crate::phonon::Speaker::load(root, threads)?);
+            }
+            let audio = self.phonon.as_mut().unwrap().stream(text, sink)?;
+            self.remember(Recording {
+                text: text.into(),
+                voice,
+                speed,
+                model: TTS_REV,
+                audio,
+            });
+            return Ok(false);
         }
         let tts = self.load(root, voice)?;
         let rate = tts.sample_rate() as u32;
@@ -254,6 +314,20 @@ mod tests {
         assert!(!play(0, 1.1, true, false).1);
         assert!(!play(0, 1., false, false).1);
         assert!(!play(0, 1., true, true).1);
+    }
+
+    #[test]
+    fn small_budget_stays_on_cpu_without_loading_models() {
+        let mut engine = crate::Engine::new(Default::default());
+        engine
+            .configure_gpu(crate::gpu::Settings {
+                mode: crate::gpu::Mode::Gpu,
+                budget: 256,
+            })
+            .unwrap();
+        assert!(engine.mt.worker.is_none());
+        assert_eq!(crate::gpu::label(), "CPU");
+        assert!(!crate::gpu::status().reason.is_empty());
     }
 
     #[test]

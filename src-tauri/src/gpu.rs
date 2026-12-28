@@ -1,46 +1,19 @@
-//! Optional GPU offload planning with a hard VRAM budget.
-//!
-//! Everything in this module is pure arithmetic over the GGUF header and
-//! environment variables, so the budget logic is unit-testable without a GPU.
-//! The planner never returns a plan above [`HARD_LIMIT_MIB`].
-//!
-//! GPU offload is experimental and disabled by default. It is only compiled in
-//! with the `cuda` Cargo feature and only enabled at runtime when
-//! `CYBERVOICE_GPU=auto` is set. Any failure falls back to CPU.
-
+//! Estimates for Hy-MT3. The cap applies to plans, not to driver allocations.
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-
-/// Absolute ceiling for every GPU allocation made by CyberVoice.
 pub const HARD_LIMIT_MIB: u64 = 1024;
-/// Working budget used by `auto` mode.
 pub const PREFERRED_LIMIT_MIB: u64 = 768;
-/// CUDA context, cuBLAS workspace and driver buffers that are not model weights.
-pub const FIXED_OVERHEAD_MIB: u64 = 256;
-/// Offloading fewer layers than this is not worth the memory.
-pub const MIN_LAYERS: u32 = 4;
-/// Context window used by the translator. Must match `translation::WINDOW`.
+pub const FIXED_OVERHEAD_MIB: u64 = 384;
+pub const MIN_LAYERS: u32 = 2;
 pub const CONTEXT_TOKENS: u64 = 2048;
-
-const MIB: u64 = 1024 * 1024;
-
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// True only when the translator actually loaded with at least one GPU layer.
-pub fn active() -> bool {
-    ACTIVE.load(SeqCst)
-}
-
-pub fn set_active(value: bool) {
-    ACTIVE.store(value, SeqCst);
-}
-
-/// Human readable backend label for the settings window.
-pub fn label() -> &'static str {
-    if active() { "CPU + GPU" } else { "CPU" }
-}
-
+pub(crate) const MIB: u64 = 1024 * 1024;
+mod client;
+pub use client::{Mode, Settings, Status, available, label, status};
+pub(crate) use client::{Worker, fallback};
+#[cfg(all(windows, feature = "cuda"))]
+mod worker;
+#[cfg(all(windows, feature = "cuda"))]
+pub use worker::run;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
     pub layers: u32,
@@ -67,17 +40,28 @@ impl ModelShape {
     pub fn kv_bytes_per_layer(&self, tokens: u64) -> u64 {
         let heads = self.kv_heads.max(1) as u64;
         let dim = (self.embedding / self.heads.max(1)) as u64;
-        2 * tokens * heads * dim * 2
+        tokens
+            .saturating_mul(4)
+            .saturating_mul(heads)
+            .saturating_mul(dim)
     }
 }
 
 /// Conservative offload plan. `budget_mib` is clamped to [`HARD_LIMIT_MIB`].
 pub fn plan(model_bytes: u64, shape: ModelShape, budget_mib: u64) -> Plan {
     let budget = budget_mib.min(HARD_LIMIT_MIB);
-    if shape.layers == 0 || budget <= FIXED_OVERHEAD_MIB {
+    if model_bytes == 0
+        || !(1..=512).contains(&shape.layers)
+        || shape.heads == 0
+        || shape.kv_heads == 0
+        || shape.kv_heads > shape.heads
+        || shape.embedding == 0
+        || !shape.embedding.is_multiple_of(shape.heads)
+        || budget <= FIXED_OVERHEAD_MIB
+    {
         return Plan::CPU;
     }
-    let weights = model_bytes / shape.layers as u64;
+    let weights = model_bytes.div_ceil(shape.layers as u64);
     let per_layer = weights.saturating_add(shape.kv_bytes_per_layer(CONTEXT_TOKENS));
     if per_layer == 0 {
         return Plan::CPU;
@@ -92,27 +76,6 @@ pub fn plan(model_bytes: u64, shape: ModelShape, budget_mib: u64) -> Plan {
         layers,
         estimated_mib: bytes.div_ceil(MIB),
     }
-}
-
-/// Plan for the translator model. Returns [`Plan::CPU`] unless the `cuda`
-/// feature is compiled in and `CYBERVOICE_GPU=auto` is set.
-pub fn translation_plan(model: &Path) -> Plan {
-    if !cfg!(feature = "cuda") {
-        return Plan::CPU;
-    }
-    let auto = std::env::var("CYBERVOICE_GPU")
-        .map(|v| v.eq_ignore_ascii_case("auto"))
-        .unwrap_or(false);
-    if !auto {
-        return Plan::CPU;
-    }
-    let Some(shape) = read_shape(model) else {
-        return Plan::CPU;
-    };
-    let Ok(bytes) = std::fs::metadata(model).map(|m| m.len()) else {
-        return Plan::CPU;
-    };
-    plan(bytes, shape, PREFERRED_LIMIT_MIB)
 }
 
 struct Cursor<R: Read> {
@@ -143,8 +106,8 @@ impl<R: Read> Cursor<R> {
     }
 
     fn skip(&mut self, len: u64) -> Option<()> {
-        std::io::copy(&mut self.reader.by_ref().take(len), &mut std::io::sink()).ok()?;
-        Some(())
+        (std::io::copy(&mut self.reader.by_ref().take(len), &mut std::io::sink()).ok()? == len)
+            .then_some(())
     }
 }
 
@@ -160,6 +123,9 @@ fn skip_value<R: Read>(c: &mut Cursor<R>, ty: u32) -> Option<()> {
         9 => {
             let element = c.u32()?;
             let count = c.u64()?;
+            if element == 9 || count > 2_000_000 {
+                return None;
+            }
             for _ in 0..count {
                 skip_value(c, element)?;
             }
@@ -183,11 +149,11 @@ fn read_u32_value<R: Read>(c: &mut Cursor<R>, ty: u32) -> Option<u32> {
             Some(u16::from_le_bytes(b) as u32)
         }
         4 => c.u32(),
-        10 => c.u64().map(|v| v as u32),
+        10 => c.u64()?.try_into().ok(),
         9 => {
             let element = c.u32()?;
             let count = c.u64()?;
-            if count > 4096 {
+            if element == 9 || count > 4096 {
                 return None;
             }
             let mut max = 0u32;
@@ -205,7 +171,7 @@ fn read_u32_value<R: Read>(c: &mut Cursor<R>, ty: u32) -> Option<u32> {
 pub fn read_shape(path: &Path) -> Option<ModelShape> {
     let file = std::fs::File::open(path).ok()?;
     let mut c = Cursor {
-        reader: std::io::BufReader::new(file),
+        reader: std::io::BufReader::new(file.take(32 * MIB)),
     };
     let mut magic = [0u8; 4];
     c.reader.read_exact(&mut magic).ok()?;
@@ -213,7 +179,7 @@ pub fn read_shape(path: &Path) -> Option<ModelShape> {
         return None;
     }
     let version = c.u32()?;
-    if !(1..=3).contains(&version) {
+    if !(2..=3).contains(&version) {
         return None;
     }
     let _tensors = c.u64()?;
@@ -221,19 +187,50 @@ pub fn read_shape(path: &Path) -> Option<ModelShape> {
     if count > 1_000_000 {
         return None;
     }
-    let mut shape = ModelShape::default();
+    let mut llama = ModelShape::default();
+    let mut hy = ModelShape::default();
+    let mut arch = None;
     for _ in 0..count {
         let key = c.string()?;
         let ty = c.u32()?;
-        match key.as_str() {
-            "llama.block_count" => shape.layers = read_u32_value(&mut c, ty)?,
-            "llama.embedding_length" => shape.embedding = read_u32_value(&mut c, ty)?,
-            "llama.attention.head_count" => shape.heads = read_u32_value(&mut c, ty)?,
-            "llama.attention.head_count_kv" => shape.kv_heads = read_u32_value(&mut c, ty)?,
+        if key == "general.architecture" && ty == 8 {
+            arch = Some(c.string()?);
+            continue;
+        }
+        let (shape, suffix) = if let Some(k) = key.strip_prefix("hunyuan-dense.") {
+            (&mut hy, k)
+        } else if let Some(k) = key.strip_prefix("llama.") {
+            (&mut llama, k)
+        } else {
+            skip_value(&mut c, ty)?;
+            continue;
+        };
+        match suffix {
+            "block_count" => shape.layers = read_u32_value(&mut c, ty)?,
+            "embedding_length" => shape.embedding = read_u32_value(&mut c, ty)?,
+            "attention.head_count" => shape.heads = read_u32_value(&mut c, ty)?,
+            "attention.head_count_kv" => shape.kv_heads = read_u32_value(&mut c, ty)?,
             _ => skip_value(&mut c, ty)?,
         }
+        if shape.layers > 0
+            && shape.embedding > 0
+            && shape.heads > 0
+            && shape.kv_heads > 0
+            && let Some(name) = arch.as_deref()
+        {
+            return match name {
+                "hunyuan-dense" if hy.kv_heads > 0 => Some(hy),
+                "llama" if llama.kv_heads > 0 => Some(llama),
+                _ => None,
+            };
+        }
     }
-    (shape.layers > 0 && shape.embedding > 0 && shape.heads > 0).then_some(shape)
+    (arch.is_none()
+        && llama.layers > 0
+        && llama.embedding > 0
+        && llama.heads > 0
+        && llama.kv_heads > 0)
+        .then_some(llama)
 }
 
 #[cfg(test)]
@@ -344,6 +341,23 @@ mod tests {
     }
 
     #[test]
+    fn pinned_hy_mt3_uses_hunyuan_dense_keys() {
+        let bytes = gguf(&[
+            ("general.architecture", 8, string_value("hunyuan-dense")),
+            ("hunyuan-dense.block_count", 4, u32_value(32)),
+            ("hunyuan-dense.embedding_length", 4, u32_value(2048)),
+            ("hunyuan-dense.attention.head_count", 4, u32_value(16)),
+            ("hunyuan-dense.attention.head_count_kv", 4, u32_value(4)),
+        ]);
+        let path = std::env::temp_dir().join(format!("cv-hy-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let shape = read_shape(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(shape.kv_bytes_per_layer(2048), 4 * MIB);
+        assert!(plan(1_950_000_000, shape, 768).layers >= 2);
+    }
+
+    #[test]
     fn rejects_foreign_files() {
         let path = std::env::temp_dir().join("cybervoice-gpu-bad.gguf");
         std::fs::File::create(&path)
@@ -352,5 +366,24 @@ mod tests {
         assert!(read_shape(&path).is_none());
         let _ = std::fs::remove_file(&path);
         assert!(read_shape(Path::new("definitely-missing.gguf")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::*;
+    #[test]
+    fn invalid_geometry_and_overflow_do_not_select_gpu() {
+        let mut shape = ModelShape {
+            layers: 32,
+            embedding: 2048,
+            heads: 16,
+            kv_heads: 4,
+        };
+        assert_eq!(plan(u64::MAX, shape, 1024), Plan::CPU);
+        assert_eq!(plan(0, shape, 1024), Plan::CPU);
+        assert_eq!(shape.kv_bytes_per_layer(u64::MAX), u64::MAX);
+        shape.kv_heads = 0;
+        assert_eq!(plan(1, shape, 1024), Plan::CPU);
     }
 }

@@ -4,6 +4,8 @@ set "ERRORLEVEL="
 set "RANDOM="
 set "wait=1"
 set "textOnly="
+set "noPhonon="
+set "voicesOnly="
 set "dev="
 set "status=1"
 set "bin=%SystemRoot%\System32"
@@ -13,6 +15,8 @@ set "builds=https://github.com/LuwnFM/CyberVoice/actions/workflows/windows.yml"
 if "%~1"=="" goto start
 if /i "%~1"=="-NoPause" goto noPause
 if /i "%~1"=="-TextOnly" goto textOnly
+if /i "%~1"=="-VoicesOnly" goto voicesOnly
+if /i "%~1"=="-NoPhonon" goto noPhonon
 if /i "%~1"=="-Dev" goto dev
 if /i "%~1"=="-Help" goto help
 if /i "%~1"=="/?" goto help
@@ -29,15 +33,27 @@ set "textOnly=1"
 shift
 goto args
 
+:voicesOnly
+set "voicesOnly=1"
+shift
+goto args
+
+:noPhonon
+set "noPhonon=1"
+shift
+goto args
+
 :dev
 set "dev=1"
 shift
 goto args
 
 :help
-echo setup.cmd [-TextOnly] [-NoPause] [-Dev]
+echo setup.cmd [-TextOnly] [-NoPause] [-NoPhonon] [-VoicesOnly] [-Dev]
 echo   -TextOnly  Skip microphone recognition. Run again without it to add dictation.
 echo   -NoPause   Return immediately when finished.
+echo   -VoicesOnly Download or recheck the Phonon pack only.
+echo   -NoPhonon Skip streaming voices and install Kokoro only for speech.
 echo   -Dev       Install models in a source checkout for local builds.
 exit /b 0
 
@@ -71,6 +87,10 @@ call :install
 set "status=%errorlevel%"
 rmdir /s /q "%stage%"
 if not "%status%"=="0" goto leave
+if defined voicesOnly (
+    echo Phonon voices ready.
+    goto leave
+)
 echo CyberVoice models ready.
 if not defined dev echo Start cybervoice.exe.
 
@@ -85,10 +105,39 @@ exit /b %status%
 if not exist "models\" (
     mkdir "models" || exit /b 1
 )
+if defined voicesOnly goto phonon
 call :translation || exit /b 1
 call :speech tts-models kokoro-int8-en-v0_19 c9f0dd393615805b0bab050c340834d5e684e732aec91c0e860cd30e982c08bd "tokens.txt voices.bin espeak-ng-data\phondata model.int8.onnx" || exit /b 1
+if not defined noPhonon call :phonon || exit /b 1
 if defined textOnly exit /b 0
 call :speech asr-models sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8 45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d "tokens.txt bpe.vocab encoder.int8.onnx encoder.int8.weights decoder.int8.onnx joiner.int8.onnx" || exit /b 1
+exit /b 0
+
+:phonon
+set "pack=phonon-31m-en"
+set "weights=https://huggingface.co/gradium/phonon-31m-en/resolve/a924866d9e6e2ad91fc3c797d3ef28587f021026"
+set "voices=https://huggingface.co/gradium/phonon-voices/resolve/48cc4f312168a83651a71485b58640f09ad4bc36"
+if not exist "models\%pack%" mkdir "%stage%\%pack%\voices" || exit /b 1
+call :phononFile "%weights%/config.json" "config.json" b5d0f88353638370d94035b7d73d7d6577c0554d78f8d7ecfd40490aae39ae85 || exit /b 1
+call :phononFile "%weights%/default-voice.safetensors" "default-voice.safetensors" dc537478eaadc1a5257fcda2e3501ab81e14c111a5d95a5838f350db2afd0f1a || exit /b 1
+call :phononFile "%weights%/model.q8.gguf" "model.q8.gguf" a7d9aad2cd6dc66473f24a08bc6d2939030ef4d751ef82349361fbef3272dbae || exit /b 1
+call :phononFile "%weights%/tokenizer.json" "tokenizer.json" 691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936 || exit /b 1
+call :phononFile "%voices%/voices/nGzMHMPAWGaJFHOo.safetensors" "voices\Delia.safetensors" a0c3dcb91b2247eca56536be9ae8e8becc1c807b1136c5fe101552d6a155b24a || exit /b 1
+call :phononFile "%voices%/voices/LMDIYE0Oa377Qh6Z.safetensors" "voices\Easton.safetensors" 45c582673cb20edb04ddcca2b5a8865ddfb0a82599efadb269021e87d20fbdd4 || exit /b 1
+call :phononFile "%voices%/voices/YyKcxPG7iIgS3jsK.safetensors" "voices\Hugh.safetensors" 3169d74b47a54d1eb15e4c243f56393abe9fe90c7e1c308ecf96ee67618b152a || exit /b 1
+call :phononFile "%voices%/voices/6PWnV0Nq4wu7RVBT.safetensors" "voices\Maeve.safetensors" 56494ee67d533ad227ff0dfd0b1c13ff5aa91f1ad6e596e66c2986ba3005e844 || exit /b 1
+call :phononFile "%voices%/voices/d9XCyhjo4JhkHF1d.safetensors" "voices\Miles.safetensors" eab20e4f159b48cfbc01b1885804e24f681f80e7a64f909182763a4e3361bee8 || exit /b 1
+call :phononFile "%voices%/voices/NbpkqMVS3CJeq2j8.safetensors" "voices\Zoey.safetensors" 97c7f8c253413574406ab80dd23f49c3ebb2517163b00a9bf86b9c4cf43e7e23 || exit /b 1
+if not exist "models\%pack%" move "%stage%\%pack%" "models\%pack%" >nul || exit /b 1
+exit /b 0
+
+:phononFile
+if exist "models\%pack%" (
+    call :verify "models\%pack%\%~2" "%~3" || exit /b 1
+    exit /b 0
+)
+call :download "%~1" "%~nx2" "%~3" || exit /b 1
+move "%stage%\%~nx2" "%stage%\%pack%\%~2" >nul || exit /b 1
 exit /b 0
 
 :translation

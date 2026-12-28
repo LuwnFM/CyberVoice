@@ -1,7 +1,10 @@
 mod unpack;
 pub use unpack::unpack_model;
 pub mod gpu;
+pub mod phonon;
 mod pipeline;
+mod prepared;
+pub use prepared::Prepared;
 mod slang;
 mod translation;
 pub use pipeline::{Chunk, Metrics};
@@ -52,6 +55,14 @@ impl Engine {
             recognizer: None,
             voice: Default::default(),
         }
+    }
+
+    pub fn set_speech_threads(&mut self, n: i32) -> Result<()> {
+        if !(1..=4).contains(&n) || self.voice.model.is_some() || self.voice.phonon.is_some() {
+            return Err("Выберите от 1 до 4 потоков и перезапустите приложение".into());
+        }
+        self.voice.threads = Some(n);
+        Ok(())
     }
 
     pub fn warmup(&mut self) -> Result<()> {
@@ -227,7 +238,7 @@ impl pipeline::Voice {
                 silence_scale: 0.2,
                 ..Default::default()
             };
-            cfg.model.num_threads = threads("TTS", 4, 4);
+            cfg.model.num_threads = self.threads.unwrap_or_else(|| threads("TTS", 4, 4));
             cfg.model.provider = Some("cpu".into());
             let k = &mut cfg.model.kokoro;
             k.model = required(&dir, "model.int8.onnx")?;

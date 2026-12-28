@@ -1,14 +1,20 @@
 [package]
 name = "cybervoice"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 
 [features]
 # Experimental: builds llama.cpp with CUDA. Requires the CUDA toolkit at build
 # time and the CUDA runtime DLLs next to the executable. Off by default.
-cuda = ["llama-cpp-2/cuda"]
+cuda = ["llama-cpp-2/cuda-no-vmm", "dep:windows"]
+
+[[example]]
+name = "accelerator"
+required-features = ["cuda"]
 
 [dependencies]
+ptts = { version = "=0.10.2", features = ["hf"] }
+xn = "=0.2.16"
 llama-cpp-2 = {version = "=0.1.161", default-features = false}
 bzip2 = "0.5.2"
 tar = "0.4.47"
@@ -21,6 +27,7 @@ sherpa-onnx = { version = "=1.13.8", default-features = false, features = ["shar
 sherpa-onnx = "=1.13.8"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", optional = true, features = ["Win32_Graphics_Dxgi"] }
 cpal = "0.15.3"
 windows-sys = {version = "0.61.2", features = ["Win32_Foundation","Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging","Win32_UI_Accessibility","Win32_System_Threading"]}
 tauri = {version = "2", features=[]}

@@ -4,14 +4,14 @@ import {createHash} from 'node:crypto';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join, dirname} from 'node:path';
+import {join, dirname, basename} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const cmd=readFileSync('setup.cmd','utf8');
 test('the installer and shipped files do not require PowerShell scripts',()=>{
   assert.doesNotMatch(cmd,/powershell|pwsh|\.ps1|executionpolicy|unblock-file/i);
   assert.doesNotMatch(readFileSync('.github/workflows/windows.yml','utf8'),/setup\.ps1/i);
-  assert.equal(cmd.match(/\b[a-f0-9]{64}\b/g)?.length,3);
+  assert.equal(cmd.match(/\b[a-f0-9]{64}\b/g)?.length,13);
   assert.doesNotMatch(cmd,/tar\.exe|llama\.zip|llama-server/i);
   assert.match(cmd,/--unpack-model/);
   assert.match(cmd,/--proto "=https" --proto-redir "=https"/);
@@ -59,20 +59,33 @@ test('Windows setup handles source, portable, upgrade, offline reuse and corrupt
     bundle(tts,['tokens.txt','voices.bin','espeak-ng-data/phondata','model.int8.onnx']);
     bundle(asr,['tokens.txt','bpe.vocab','encoder.int8.onnx','encoder.int8.weights','decoder.int8.onnx','joiner.int8.onnx']);
     writeFileSync(join(dist,'translation.gguf'),'model');
+    const voices=[...cmd.matchAll(/^call :phononFile "[^"]+" "([^"]+)" /gm)];
+    assert.equal(voices.length,10);
+    for(const [,file] of voices) {
+      const path=join(dist,basename(file));
+      mkdirSync(dirname(path),{recursive:true});
+      writeFileSync(path,'phonon fixture');
+    }
     // Substitute only the test copy's download source and expected hashes.
     // The production installer accepts no URL, path or hash overrides.
     const dest=pathToFileURL(dist).href.replaceAll('%','%%');
     const local=cmd.replace('--proto "=https" --proto-redir "=https"','--proto "=file"')
       .replace('"%stage%\\%~2" "%~1"','"%stage%\\%~2" "'+dest+'/%~2"')
       .replace(/^.*\b[a-f0-9]{64}\b.*$/gm,line=>{
-        const file=line.includes('tts-models')?tts+'.tar.bz2':line.includes('asr-models')?asr+'.tar.bz2':
+        const file=line.includes('call :phononFile')?basename(line.split('"')[3]):
+          line.includes('tts-models')?tts+'.tar.bz2':line.includes('asr-models')?asr+'.tar.bz2':
           'translation.gguf';
         return line.replace(/\b[a-f0-9]{64}\b/,createHash('sha256').update(readFileSync(join(dist,file))).digest('hex'));
       });
     assert.ok(local.includes('file:///'));
     writeFileSync(script,local);
     copyFileSync('cybervoice.exe',join(root,'cybervoice.exe'));
-    run(['-Dev','-TextOnly']);
+    run(['-Dev','-TextOnly','-NoPhonon']);
+    const pack=join(root,'models','phonon-31m-en');
+    assert.ok(!existsSync(pack));
+    assert.match(run(['-VoicesOnly']),/Phonon voices ready/);
+    run(['-TextOnly']);
+    for(const [,file] of voices) assert.ok(existsSync(join(pack,file)));
     assert.ok(existsSync(join(root,'models',tts,'voices.bin')));
     assert.ok(!existsSync(join(root,'models',asr)));
 
@@ -87,6 +100,11 @@ test('Windows setup handles source, portable, upgrade, offline reuse and corrupt
     rmSync(dist,{recursive:true});
     run([]);
     run(['-textonly']);
+    const phonon=join(pack,'model.q8.gguf');
+    writeFileSync(phonon,'corrupt');
+    assert.match(run(['-TextOnly'],1),/SHA-256 mismatch/);
+    run(['-TextOnly','-NoPhonon']);
+    writeFileSync(phonon,'phonon fixture');
     rmSync(join(root,'models',asr,'tokens.txt'));
     assert.match(run([],1),/Missing .*tokens.txt/);
     run(['-TextOnly']);

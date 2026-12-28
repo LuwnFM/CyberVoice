@@ -17,10 +17,21 @@ use std::{
     },
 };
 
-const WINDOW: usize = 2048;
+const WINDOW: usize = crate::gpu::CONTEXT_TOKENS as usize;
 const OUTPUT: usize = 384;
 pub(crate) const OFFLINE: &str = "Переводчик остановлен";
 static BACKEND: OnceLock<Result<LlamaBackend>> = OnceLock::new();
+
+pub(crate) fn backend() -> Result<&'static LlamaBackend> {
+    BACKEND
+        .get_or_init(|| {
+            let mut b = LlamaBackend::init().map_err(|e| e.to_string())?;
+            b.void_logs();
+            Ok(b)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 struct Request {
     prompt: String,
@@ -34,6 +45,9 @@ pub struct Translator {
 }
 impl Translator {
     pub fn start(root: &Path) -> Result<Self> {
+        Self::load(root, None)
+    }
+    pub(crate) fn load(root: &Path, gpu: Option<(usize, u32)>) -> Result<Self> {
         let file = root.join("models/translation.gguf");
         if !file.is_file() {
             return Err("Нет translation.gguf. Запустите setup.cmd рядом с программой.".into());
@@ -44,35 +58,28 @@ impl Translator {
             .name("hy-mt".into())
             .spawn(move || {
                 let run = || -> Result<()> {
-                    let backend = BACKEND
-                        .get_or_init(|| {
-                            let mut b = LlamaBackend::init().map_err(|e| e.to_string())?;
-                            b.void_logs();
-                            Ok(b)
-                        })
-                        .as_ref()
-                        .map_err(Clone::clone)?;
-                    // GPU offload is experimental and off by default. A failed
-                    // GPU load falls back to CPU exactly once.
-                    let mut layers = crate::gpu::translation_plan(&file).layers;
-                    let model = loop {
-                        match LlamaModel::load_from_file(
-                            backend,
-                            &file,
-                            &LlamaModelParams::default().with_n_gpu_layers(layers),
-                        ) {
-                            Ok(model) => break model,
-                            Err(_) if layers > 0 => layers = 0,
-                            Err(e) => return Err(format!("Ошибка загрузки Hy-MT3: {e}")),
-                        }
+                    let backend = backend()?;
+
+                    let params = match gpu {
+                        Some((device, layers)) => LlamaModelParams::default()
+                            .with_n_gpu_layers(layers)
+                            .with_devices(&[device])
+                            .map_err(|e| e.to_string())?,
+                        None => LlamaModelParams::default().with_n_gpu_layers(0),
                     };
-                    crate::gpu::set_active(layers > 0);
+                    let model = LlamaModel::load_from_file(backend, &file, &params)
+                        .map_err(|e| format!("Ошибка загрузки Hy-MT3: {e}"))?;
                     let n = super::threads("MT", 4, 6);
                     let params = LlamaContextParams::default()
                         .with_n_ctx(NonZeroU32::new(WINDOW as u32))
                         .with_n_batch(WINDOW as u32)
                         .with_n_threads(n)
                         .with_n_threads_batch(n);
+                    let params = if gpu.is_some() {
+                        params.with_n_ubatch(128)
+                    } else {
+                        params
+                    };
                     let mut ctx = model
                         .new_context(backend, params)
                         .map_err(|e| e.to_string())?;

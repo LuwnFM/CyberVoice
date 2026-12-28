@@ -68,23 +68,23 @@ pub fn is_virtual_cable(name: &str) -> bool {
     .any(|p| n.contains(p))
 }
 
-/// Resolve the Windows default playback device for voice preview.
-///
-/// Preview must never reach the game voice cable, so a virtual cable is
-/// rejected instead of being used as a fallback. The returned name is passed
-/// back to [`play`] so the route cannot change between the check and playback.
-pub fn preview_route() -> Result<String> {
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or("Нет системного устройства воспроизведения. Подключите наушники или динамики.")?;
-    let name = device.name().map_err(error)?;
-    if is_virtual_cable(&name) {
-        return Err(format!(
-            "Системное устройство «{name}» похоже на виртуальный кабель. Выберите физические наушники или динамики в параметрах звука Windows."
-        ));
+fn preview_blocked(name: &str, game: &str) -> bool {
+    name.trim().is_empty()
+        || is_virtual_cable(name)
+        || (!game.is_empty() && name.trim().eq_ignore_ascii_case(game.trim()))
+}
+
+// Retain the checked WASAPI endpoint even if device names or defaults change.
+pub fn preview_route(game: &str) -> Result<(Device, StreamConfig)> {
+    let output = output("")?;
+    let name = output.0.name().map_err(error)?;
+    if preview_blocked(&name, game) {
+        return Err("Для пробы выберите в Windows наушники по умолчанию, а в CyberVoice отдельный игровой выход.".into());
     }
-    Ok(name)
+    Ok(output)
+}
+pub fn output(name: &str) -> Result<(Device, StreamConfig)> {
+    select(name, false)
 }
 fn select(name: &str, input: bool) -> Result<(Device, StreamConfig)> {
     let host = cpal::default_host();
@@ -200,15 +200,21 @@ pub fn capture(name: &str, job: &Arc<Control>, engine: &mut Engine, slang: bool)
     engine.recognize_with_slang(rate as i32, &pcm, slang)
 }
 
+pub struct Timing {
+    pub first: u64,
+    pub open: u64,
+    pub pcm: u64,
+    pub ptt: u64,
+}
 pub fn play(
-    name: &str,
+    output: (Device, StreamConfig),
     chunks: Receiver<Chunk>,
     job: &Arc<Control>,
     radio_key: Option<u16>,
     mut onset: impl FnMut(u64),
-) -> Result<(u64, u64)> {
+) -> Result<Timing> {
     job.check()?;
-    let (device, cfg) = select(name, false)?;
+    let (device, cfg) = output;
     let channels = cfg.channels as usize;
     let hz = cfg.sample_rate.0 as f64;
     let start = *job.start.get_or_init(Instant::now);
@@ -227,6 +233,7 @@ pub fn play(
             Err(_) => continue,
         }
     };
+    let pcm = start.elapsed().as_millis() as u64;
     let mut current = Some(first_chunk);
     let mut pos = 0.0_f64;
     let mut drained = 0;
@@ -277,6 +284,7 @@ pub fn play(
             None,
         )
         .map_err(error)?;
+    let radio_start = Instant::now();
     let guard = radio_key
         .map(|vk| crate::radio::Transmission::start(vk, job))
         .transpose()?;
@@ -288,6 +296,7 @@ pub fn play(
         }
     }
     job.check()?;
+    let ptt = radio_start.elapsed().as_millis() as u64;
     stream.play().map_err(error)?;
     ready.store(true, SeqCst);
     let open_ms = start.elapsed().as_millis() as u64;
@@ -313,13 +322,26 @@ pub fn play(
         .load(SeqCst)
         .checked_sub(1)
         .ok_or("Нет звука".to_owned())?;
-    Ok((first_ms, open_ms))
+    Ok(Timing {
+        first: first_ms,
+        open: open_ms,
+        pcm,
+        ptt,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn preview_rejects_renamed_game_device() {
+        assert!(preview_blocked("RP Mic", "rp mic"));
+        assert!(preview_blocked("CABLE Input", ""));
+        assert!(preview_blocked("", ""));
+        assert!(!preview_blocked("Headphones", "CABLE Input"));
+        assert!(!preview_blocked("Headphones", ""));
+    }
     #[test]
     fn detects_virtual_cables() {
         for name in [

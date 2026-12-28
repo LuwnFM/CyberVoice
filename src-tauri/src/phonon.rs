@@ -1,0 +1,136 @@
+//! Streaming English TTS. Fixed IDs preserve all saved Kokoro voices.
+use crate::{Chunk, Result, pipeline::Sink};
+use ptts::{
+    checkpoint::{Checkpoint, ResolveOptions},
+    preprocess::Lang,
+    synth::{DeviceKind, Quant, SpeechOptions, Synth},
+};
+use std::{path::Path, sync::atomic::Ordering};
+
+pub const FIRST: i32 = 100;
+pub const NAMES: [&str; 7] = [
+    "default", "Delia", "Zoey", "Maeve", "Easton", "Miles", "Hugh",
+];
+const DIRECTORY: &str = "models/phonon-31m-en";
+
+pub fn installed(root: &Path) -> bool {
+    let dir = root.join(DIRECTORY);
+    [
+        "model.q8.gguf",
+        "config.json",
+        "tokenizer.json",
+        "default-voice.safetensors",
+    ]
+    .iter()
+    .all(|file| dir.join(file).is_file())
+        && NAMES[1..]
+            .iter()
+            .all(|name| dir.join(format!("voices/{name}.safetensors")).is_file())
+}
+
+fn name(id: i32) -> Result<&'static str> {
+    let i = id.checked_sub(FIRST).ok_or("Нет выбранного голоса")?;
+    NAMES
+        .get(i as usize)
+        .copied()
+        .ok_or_else(|| "Нет выбранного голоса".into())
+}
+
+pub(crate) struct Speaker {
+    model: Synth,
+    speed: Option<f32>,
+}
+
+fn error(e: ptts::Error) -> String {
+    format!("Phonon · {e}")
+}
+
+impl Speaker {
+    pub fn load(root: &Path, _threads: i32) -> Result<Self> {
+        if !installed(root) {
+            return Err("Для Phonon запустите setup.cmd или выберите Kokoro".into());
+        }
+        // xn initializes its thread pool once. On Unix set RAYON_NUM_THREADS
+        // before startup, since xn's setter mutates the process environment.
+        #[cfg(windows)]
+        xn::utils::set_num_threads(_threads as usize);
+        let cp = Checkpoint::resolve(
+            root.join(DIRECTORY),
+            ResolveOptions {
+                quant: Quant::Q80,
+                weights: Some("model.q8.gguf"),
+            },
+        )
+        .map_err(error)?;
+        let mut model = cp
+            .builder(Lang::En)
+            .device(DeviceKind::Cpu)
+            .build()
+            .map_err(error)?;
+        cp.register_voices(&mut model);
+        Ok(Self { model, speed: None })
+    }
+
+    pub fn stream(&mut self, text: &str, sink: &Sink) -> Result<Chunk> {
+        let options = SpeechOptions::default().voice(name(sink.voice)?);
+        if self.speed != Some(sink.speed) {
+            // Phonon conditions duration, so this is a target, not resampling.
+            let delta = (sink.speed.recip() - 1.).clamp(-0.3, 0.3);
+            self.model
+                .set_conditions([("duration_delta".into(), delta.to_string())].into())
+                .map_err(error)?;
+            self.speed = Some(sink.speed);
+        }
+        let stream = self.model.stream_with(text, &options).map_err(error)?;
+        let rate = stream.sample_rate();
+        let mut full = Vec::new();
+        for part in stream {
+            if sink.cancel.load(Ordering::Acquire) {
+                return Err("Отменено".into());
+            }
+            let samples = part.map_err(error)?;
+            if samples.is_empty() {
+                continue;
+            }
+            if samples.iter().any(|x| !x.is_finite())
+                || full.len() + samples.len() > rate as usize * 180
+            {
+                return Err("Ошибка потока Phonon".into());
+            }
+            full.extend_from_slice(&samples);
+            sink.output
+                .send(Chunk {
+                    rate,
+                    samples: samples.into(),
+                })
+                .map_err(|_| "Стоп")?;
+        }
+        if full.is_empty() || sink.cancel.load(Ordering::Acquire) {
+            return Err("Синтез прерван".into());
+        }
+        Ok(Chunk {
+            rate,
+            samples: full.into(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stable_ids_and_no_implicit_downloads() {
+        assert_eq!(name(100).unwrap(), "default");
+        assert_eq!(name(106).unwrap(), "Hugh");
+        for bad in [i32::MIN, 0, 10, 99, 107, i32::MAX] {
+            assert!(name(bad).is_err());
+        }
+        let mut e = crate::Engine::new("nonexistent-model-folder".into());
+        assert!(
+            e.synthesize("Hello", 100, 1.)
+                .unwrap_err()
+                .contains("setup.cmd")
+        );
+        assert!(e.voice.model.is_none());
+    }
+}

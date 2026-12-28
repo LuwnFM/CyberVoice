@@ -1,7 +1,15 @@
 @echo off
-rem CyberVoice hardware benchmark. See scripts\benchmark.ps1 for details.
 setlocal
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\benchmark.ps1" %*
-set "status=%errorlevel%"
-if not "%status%"=="0" echo Benchmark did not complete. See the messages above.
-exit /b %status%
+cd /d "%~dp0"
+if not exist "bench.exe" (
+  echo Download the Windows artifact including bench.exe.
+  exit /b 2
+)
+bench.exe %*
+if errorlevel 1 (
+  echo Benchmark failed. Check models and run setup.cmd.
+  exit /b 1
+)
+if /i "%~1"=="--check" exit /b 0
+if /i "%~1"=="--voices" exit /b 0
+echo Saved benchmark-results.md and benchmark-results.json

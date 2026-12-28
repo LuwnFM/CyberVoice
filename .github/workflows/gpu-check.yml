@@ -1,19 +1,18 @@
-name: GPU compile check
+name: Windows CUDA package
 on:
-  workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 concurrency:
   group: gpu-check-${{ github.ref }}
   cancel-in-progress: true
-# This workflow only proves that the `cuda` feature compiles. GitHub runners
-# have no NVIDIA GPU, so it cannot measure VRAM or verify that offload works.
-# Real hardware checks belong to benchmark.cmd on the user's machine.
 jobs:
   cuda-compile:
-    runs-on: windows-latest
-    timeout-minutes: 90
+    runs-on: windows-2022
+    timeout-minutes: 120
     env:
+      CUDAARCHS: '89'
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
       LLAMA_STATIC_CRT: '1'
       CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
       _CL_: /MT
@@ -24,15 +23,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ github.ref }}
           persist-credentials: false
-      - name: Show the CUDA toolkit version
-        shell: pwsh
-        run: |
-          if (Test-Path "$env:CUDA_PATH\bin\nvcc.exe") {
-            & "$env:CUDA_PATH\bin\nvcc.exe" --version
-          } else {
-            throw "CUDA toolkit is not installed on this runner"
-          }
+      - name: Verify the triggering commit
+        run: if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Branch advanced, use latest CI run." }
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: CyberVoice-windows-x64-CPU
+          path: portable
+      - name: Install CUDA compiler and cuBLAS on the runner
+        uses: Jimver/cuda-toolkit@c35baa1a18fd1fc9dcf47c5bd839bf30559c0bc3 # v0.2.24
+        with:
+          cuda: '12.9.0'
+          method: network
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","visual_studio_integration","cccl"]'
+      - run: nvcc --version
       - name: Cache cargo registry and build output
         uses: actions/cache@v4
         with:
@@ -41,5 +46,34 @@ jobs:
             ~\.cargo\git
             src-tauri\target
           key: cargo-${{ runner.os }}-x64-cuda-${{ hashFiles('src-tauri/Cargo.lock') }}
-      - run: cargo check --locked --manifest-path src-tauri/Cargo.toml --lib --bins --features cuda
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --features cuda
+      - name: Check native dependencies
+        shell: pwsh
+        run: |
+          $name='sherpa-onnx-v1.13.8-win-x64-static-MT-Release-lib.tar.bz2'
+          $archive=Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/$name" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '56ffcf3c454c1f14f7bc9887286cc8143e7e542dc632804e1c447d5f8d534eaf') { throw 'Incorrect sherpa-onnx archive' }
+          "SHERPA_ONNX_ARCHIVE_DIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - name: Build isolated CUDA translator for RTX 40 series
+        run: cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features cuda --example accelerator
+      - name: Stage and smoke test GPU package without models or NVIDIA hardware
+        shell: pwsh
+        run: |
+          $bin = New-Item -ItemType Directory -Path portable/cuda
+          Copy-Item src-tauri/target/release/examples/accelerator.exe $bin
+          foreach ($dll in 'cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll') {
+            Copy-Item "$env:CUDA_PATH\bin\$dll" $bin
+          }
+          if (Test-Path "$env:CUDA_PATH\EULA.txt") { Copy-Item "$env:CUDA_PATH\EULA.txt" $bin }
+          Push-Location portable
+          .\bench.exe --check
+          if ($LASTEXITCODE -ne 0) { throw 'Missing CPU fallback' }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $response = & .\cuda\accelerator.exe --check
+          if ($LASTEXITCODE -ne 0 -or $response -ne 'OK') { throw 'CUDA runtime load failed' }
+          Pop-Location
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: CyberVoice-windows-x64-CUDA
+          if-no-files-found: error
+          path: portable/

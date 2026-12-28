@@ -20,14 +20,14 @@ export function createFlow(invoke, update) {
     try {
       update({phase:speak?'preparing':kind==='record'?'recording':'translating',
         error:'',elapsed:'', ...(!speak?{en:'', stats:null}:{})});
-      await invoke('begin');
+      await invoke('begin',{confirm:speak});
       if (!alive()) return false;
       if (speak) {
         if (!en.trim()) throw Error('Сначала получите перевод.');
-        const {metrics,first} = await task({kind:'render',id:turn.id,
+        const {metrics,first,pcm,ptt:radio,prestarted} = await task({kind:'render',id:turn.id,
           text:en.trim(),transmit:ptt,voice,speed,device:output});
         if (!alive()) return false;
-        update({elapsed:seconds(first),stats:metrics});
+        update({elapsed:seconds(first),stats:{...metrics,pcm,radio,prestarted}});
         return true;
       }
       let asr = null;
@@ -47,8 +47,7 @@ export function createFlow(invoke, update) {
       if (!alive()) return false;
       update({en:translated,stats:{asr,mt_ms:Math.round(performance.now()-before)},
         elapsed:seconds(performance.now()-(turn.releaseTime ?? start))});
-      if (translated.length<=160)
-        task({kind:'prepare',text:translated,voice,speed}).catch(()=>{});
+      task({kind:'prepare',text:translated,voice,speed}).catch(()=>{});
       return true;
     } catch (e) {
       if (alive()) update({error:e.message || String(e),elapsed:''});

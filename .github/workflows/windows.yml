@@ -51,24 +51,37 @@ jobs:
           if ((Get-FileHash $archive).Hash -ne '56ffcf3c454c1f14f7bc9887286cc8143e7e542dc632804e1c447d5f8d534eaf') { throw 'Incorrect sherpa-onnx archive' }
           "SHERPA_ONNX_ARCHIVE_DIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib --bins -- -D warnings
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib --bins --examples -- -D warnings
       - run: cargo check --locked --manifest-path src-tauri/Cargo.toml --lib --bins
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --bins --release
       - run: npm run tauri build -- --no-bundle
-      - run: Copy-Item src-tauri/target/release/cybervoice.exe ./
+      - run: cargo build --locked --release --manifest-path src-tauri/Cargo.toml --example bench
+      - run: Copy-Item src-tauri/target/release/cybervoice.exe,src-tauri/target/release/examples/bench.exe ./
+      - run: .\benchmark.cmd --check
       - run: node --test tests/setup.test.js
+      - name: Test real streaming voices on manual builds
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          .\setup.cmd -VoicesOnly -NoPause
+          if ($LASTEXITCODE -ne 0) { throw 'Phonon setup failed' }
+          .\benchmark.cmd --voices
       - name: Verify the release archive layout
         shell: pwsh
         run: |
-          foreach ($f in 'cybervoice.exe','README.md','setup.cmd') {
+          foreach ($f in 'cybervoice.exe','README.md','setup.cmd','bench.exe','benchmark.cmd') {
             if (-not (Test-Path $f)) { throw "Missing $f in the artifact" }
           }
           if ((Get-Item cybervoice.exe).Length -lt 1MB) { throw 'cybervoice.exe is unexpectedly small' }
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: CyberVoice-windows-x64
+          name: CyberVoice-windows-x64-CPU
           if-no-files-found: error
           path: |
             cybervoice.exe
             README.md
             setup.cmd
+            bench.exe
+            benchmark.cmd
+  cuda:
+    needs: preview
+    uses: ./.github/workflows/gpu-check.yml
