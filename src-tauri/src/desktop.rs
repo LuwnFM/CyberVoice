@@ -76,7 +76,7 @@ async fn warmup(app: State<'_, App>, slang: bool) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         std::thread::scope(|scope| {
             let text = scope.spawn(|| mt.lock().unwrap().translate("Добрый вечер.", false));
-            let voice = scope.spawn(|| tts.lock().unwrap().synthesize("Ready.", 0, 1.0));
+            let voice = scope.spawn(|| tts.lock().unwrap().prepare("Ready.", 0, 1.0));
             let input = asr.lock().unwrap().warm_recognition(slang);
             text.join().map_err(|_| "Ошибка перевода")??;
             voice.join().map_err(|_| "Ошибка синтеза")??;
@@ -127,12 +127,14 @@ async fn process(
             Task::Translate { text, slang } => {
                 let mut guard = locked()?;
                 job.check()?;
-                Ok(guard.translate(&text, slang)?.into())
+                Ok(guard
+                    .translate_cancellable(&text, slang, job.cancelled.clone())?
+                    .into())
             }
             Task::Prepare { text, voice, speed } => {
                 let mut guard = locked()?;
                 job.check()?;
-                guard.synthesize(&text, voice, speed)?;
+                guard.prepare(&text, voice, speed)?;
                 Ok(serde_json::Value::Null)
             }
             Task::Render {

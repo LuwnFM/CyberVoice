@@ -1,6 +1,6 @@
 [package]
 name = "cybervoice"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,10 @@ bzip2 = "0.5.2"
 tar = "0.4.47"
 serde = {version = "1", features = ["derive"]}
 serde_json = "1"
+# Keep ONNX Runtime's Linux C++ ABI isolated from llama.cpp's std::regex.
+[target.'cfg(target_os = "linux")'.dependencies]
+sherpa-onnx = { version = "=1.13.8", default-features = false, features = ["shared"] }
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 sherpa-onnx = "=1.13.8"
 
 [target.'cfg(windows)'.dependencies]

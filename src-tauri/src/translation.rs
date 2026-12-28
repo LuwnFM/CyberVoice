@@ -10,16 +10,21 @@ use llama_cpp_2::{
 use std::{
     num::NonZeroU32,
     path::Path,
-    sync::{OnceLock, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
+    },
 };
 
 const WINDOW: usize = 2048;
 const OUTPUT: usize = 384;
-const OFFLINE: &str = "Переводчик остановлен";
+pub(crate) const OFFLINE: &str = "Переводчик остановлен";
 static BACKEND: OnceLock<Result<LlamaBackend>> = OnceLock::new();
 
 struct Request {
     prompt: String,
+    cancel: Arc<AtomicBool>,
     reply: mpsc::Sender<Result<Option<String>>>,
 }
 
@@ -86,12 +91,14 @@ impl Translator {
         &self,
         ru: &str,
         cyberpunk: bool,
+        cancel: Arc<AtomicBool>,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<String> {
         let (reply, rx) = mpsc::channel();
         self.requests
             .send(Request {
                 prompt: prompt(ru, cyberpunk),
+                cancel,
                 reply,
             })
             .map_err(|_| OFFLINE)?;
@@ -153,6 +160,9 @@ fn generate(
     let mut sampler = LlamaSampler::greedy();
     let mut bytes = Vec::new();
     for pos in previous.len()..previous.len() + OUTPUT {
+        if req.cancel.load(Relaxed) {
+            return Err("Отменено".into());
+        }
         let token = sampler.sample(ctx, -1);
         if vocab.is_eog(token) {
             return if bytes.is_empty() {

@@ -115,7 +115,7 @@
       <div class="statusline"><i class={{warn:model!=='Модели готовы'}}></i>{model}</div>
       <div class="fine">Локально · CPU</div>
     </div>
-    <div class="credit">LuwnFM <span>0.1.0</span></div>
+    <div class="credit">LuwnFM <span>0.1.1</span></div>
   </aside>
   <div class="content">
     <header>

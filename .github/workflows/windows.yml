@@ -11,6 +11,8 @@ jobs:
     timeout-minutes: 45
     env:
       LLAMA_STATIC_CRT: '1'
+      CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
+      _CL_: /MT
       LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'

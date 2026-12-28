@@ -43,7 +43,7 @@ test('Windows setup handles source, portable, upgrade, offline reuse and corrupt
 
     const asr='sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8';
     const tts='kokoro-int8-en-v0_19';
-    const tar=join(process.env.SystemRoot,'System32','tar.exe');
+    // CI creates fixtures with Python so a missing Windows bzip2 cannot mask installer regressions.
     const bundle=(name,files)=>{
       const src=join(data,name);
       for(const path of files) {
@@ -52,7 +52,9 @@ test('Windows setup handles source, portable, upgrade, offline reuse and corrupt
         writeFileSync(file,'fixture');
       }
       const out=join(dist,name+'.tar.bz2');
-      execFileSync(tar,['-cjf',out,'-C',data,name]);
+      execFileSync('python',['-c',
+        'import sys,tarfile; f=tarfile.open(sys.argv[1],"w:bz2"); f.add(sys.argv[2],arcname=sys.argv[3]); f.close()',
+        out,src,name]);
     };
     bundle(tts,['tokens.txt','voices.bin','espeak-ng-data/phondata','model.int8.onnx']);
     bundle(asr,['tokens.txt','bpe.vocab','encoder.int8.onnx','encoder.int8.weights','decoder.int8.onnx','joiner.int8.onnx']);

@@ -73,7 +73,31 @@ impl Engine {
     }
 
     pub fn translate(&mut self, ru: &str, cyberpunk: bool) -> Result<String> {
-        self.mt.run(&self.root, ru, cyberpunk, |_| Ok(()))
+        self.translate_cancellable(ru, cyberpunk, Arc::default())
+    }
+    pub fn translate_cancellable(
+        &mut self,
+        ru: &str,
+        cyberpunk: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<String> {
+        self.mt.run(&self.root, ru, cyberpunk, cancel, |_| Ok(()))
+    }
+
+    // Prime the exact audio cache without assembling a second PCM buffer.
+    pub fn prepare(&mut self, text: &str, voice: i32, speed: f32) -> Result<()> {
+        let (output, _rx) = mpsc::channel();
+        self.voice.say(
+            &self.root,
+            text,
+            &pipeline::Sink {
+                voice,
+                speed,
+                output,
+                cancel: Arc::default(),
+            },
+        )?;
+        Ok(())
     }
 
     pub fn render(
@@ -227,6 +251,12 @@ mod tests {
         let mut engine = Engine::new(PathBuf::new());
         assert!(engine.recognize(16000, &[0.; 16000]).is_err());
         assert!(engine.translate(&"я".repeat(401), true).is_err());
+        assert_eq!(
+            engine
+                .translate_cancellable("Привет", true, Arc::new(AtomicBool::new(true)))
+                .unwrap_err(),
+            "Отменено"
+        );
         assert!(engine.synthesize("ab\0cd", 0, 1.0).is_err());
         assert!(engine.synthesize("Привет", 0, 1.0).is_err());
         assert!(

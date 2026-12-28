@@ -22,9 +22,13 @@ impl Translations {
         root: &Path,
         ru: &str,
         slang: bool,
+        cancel: Arc<AtomicBool>,
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<String> {
         validate(ru, 400)?;
+        if cancel.load(SeqCst) {
+            return Err("Отменено".into());
+        }
         let ru = ru.trim();
         if let Some((_, _, en)) = self.cache.iter().find(|(t, s, _)| t == ru && *s == slang) {
             replay(en, emit)?;
@@ -34,11 +38,11 @@ impl Translations {
             self.translator = Some(Translator::start(root)?);
         }
         let translator = self.translator.as_ref().unwrap();
-        let result = translator.translate(ru, slang, emit);
+        let result = translator.translate(ru, slang, cancel, emit);
         if let Ok(en) = &result {
             self.cache.push_front((ru.into(), slang, en.clone()));
             self.cache.truncate(64);
-        } else {
+        } else if matches!(&result,Err(e) if e==crate::translation::OFFLINE) {
             self.translator = None;
         }
         result
@@ -179,7 +183,7 @@ pub(crate) fn render(
                 send(text)?;
                 return Ok((text.to_owned(), 0));
             };
-            let en = mt.run(root, text, slang, send)?;
+            let en = mt.run(root, text, slang, cancel.clone(), send)?;
             Ok::<_, String>((en, start.elapsed().as_millis() as u64))
         });
         let mut cached = true;
