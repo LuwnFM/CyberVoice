@@ -1,5 +1,6 @@
 use super::Result;
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -56,6 +57,10 @@ impl Drop for Translator {
     }
 }
 impl Translator {
+    pub fn exited(&mut self) -> bool {
+        !matches!(self.process.try_wait(), Ok(None))
+    }
+
     pub fn start(root: &Path) -> Result<Self> {
         let model = root.join("models/translation.gguf");
         let binary = root.join("runtime").join(if cfg!(windows) {
@@ -77,6 +82,7 @@ impl Translator {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
+        let threads = super::threads("MT", 4, 6).to_string();
         let process = command
             .arg("-m")
             .arg(model)
@@ -94,9 +100,9 @@ impl Translator {
                 "-np",
                 "1",
                 "-t",
-                "3",
+                &threads,
                 "-tb",
-                "3",
+                &threads,
                 "--no-webui",
                 "--alias",
                 "hy-mt",
@@ -144,28 +150,99 @@ impl Translator {
         }
         Err("Истекло время запуска переводчика".into())
     }
-    pub fn translate(&self, ru: &str, cyberpunk: bool) -> Result<String> {
+    pub fn translate(
+        &self,
+        ru: &str,
+        cyberpunk: bool,
+        emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<String> {
         let body = json!({"model":"hy-mt","messages":[{"role":"user","content":prompt(ru,cyberpunk)}],
-            "temperature":0.0,"max_tokens":384,"stream":false});
-        let data: Value = self
+            "temperature":0.0,"max_tokens":384,"stream":true,"cache_prompt":true});
+        let mut response = self
             .agent
             .post(format!("{}/v1/chat/completions", self.base))
             .header("Authorization", format!("Bearer {}", self.token))
             .send_json(&body)
-            .and_then(|mut response| response.body_mut().read_json())
             .map_err(|e| format!("Ошибка локального перевода: {e}"))?;
-        extract(&data)
+        read_stream(BufReader::new(response.body_mut().as_reader()), emit)
     }
 }
-fn extract(data: &Value) -> Result<String> {
-    let choice = &data["choices"][0];
-    if choice["finish_reason"] != "stop" {
-        return Err("Перевод неполный. Разделите реплику на части.".into());
+
+// llama-server emits one JSON object per SSE data line. Never flush an
+// unfinished tail on EOF, cancellation, a server error or a token limit.
+fn read_stream(reader: impl BufRead, mut emit: impl FnMut(&str) -> Result<()>) -> Result<String> {
+    let mut text = String::new();
+    let mut sent = 0;
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("Ошибка потока перевода: {e}"))?;
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        if data.trim() == "[DONE]" {
+            break;
+        }
+        let event: Value = serde_json::from_str(data).map_err(|_| "Ошибка ответа переводчика")?;
+        if event.get("error").is_some() {
+            return Err("Ошибка локального перевода".into());
+        }
+        let choice = &event["choices"][0];
+        if let Some(delta) = choice["delta"]["content"].as_str() {
+            text.push_str(delta);
+        }
+        if text.contains('\0') || text.chars().count() > 900 {
+            return Err("Слишком длинный перевод".into());
+        }
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            if reason != "stop" {
+                break;
+            }
+            super::validate(&text, 900)?;
+            flush(&text[sent..], &mut emit)?;
+            return Ok(text.trim().to_owned());
+        }
+        sent += sentences(&text[sent..], &mut emit)?;
     }
-    let text = choice["message"]["content"].as_str().unwrap_or("").trim();
-    super::validate(text, 900)?;
-    Ok(text.to_owned())
+    Err("Перевод неполный. Разделите реплику на части.".into())
 }
+
+fn flush(text: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+    if text.chars().any(|c| c.is_ascii_alphanumeric()) {
+        emit(text.trim())?;
+    }
+    Ok(())
+}
+
+// Keep the last sentence until the next word. Avoid splitting decimals,
+// initials, ellipses and common titles. Reuse these boundaries on cache hits.
+fn sentences(text: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<usize> {
+    let mut start = 0;
+    for (i, ch) in text.char_indices() {
+        if !ch.is_whitespace() || !text[i..].trim_start().starts_with(char::is_alphanumeric) {
+            continue;
+        }
+        let prefix = &text[start..i];
+        let word = prefix.split_whitespace().next_back().unwrap_or("");
+        if prefix.ends_with(['!', '?'])
+            || (prefix.ends_with('.')
+                && word.len() > 2
+                && word.matches('.').count() == 1
+                && !matches!(
+                    word,
+                    "Dr." | "Mr." | "Mrs." | "Ms." | "Prof." | "St." | "vs."
+                ))
+        {
+            flush(prefix, emit)?;
+            start = i;
+        }
+    }
+    Ok(start)
+}
+
+pub fn replay(text: &str, mut emit: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let sent = sentences(text, &mut emit)?;
+    flush(&text[sent..], &mut emit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,10 +254,30 @@ mod tests {
         assert!(!prompt("Чумба", false).contains("choom"));
     }
     #[test]
-    fn rejects_truncated_translation() {
-        assert!(
-            extract(&json!({"choices":[{"finish_reason":"length","message":{"content":"Half"}}]}))
-                .is_err()
+    fn streams_sentences_and_keeps_decimals_and_titles() {
+        let mut parts = Vec::new();
+        let data = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Dr. V paid 2.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"50 eddies! Wait\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\".\"},\"finish_reason\":\"stop\"}]}\n",
+            "data: [DONE]\n"
         );
+        let en = read_stream(data.as_bytes(), |part| {
+            parts.push(part.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(en, "Dr. V paid 2.50 eddies! Wait.");
+        assert_eq!(parts, ["Dr. V paid 2.50 eddies!", "Wait."]);
+    }
+
+    #[test]
+    fn rejects_truncated_translation() {
+        for stop in ["length", "content_filter"] {
+            let item = json!({"delta":{"content":"Half"},"finish_reason":stop});
+            let data = format!("data: {{\"choices\":[{item}]}}\n");
+            assert!(read_stream(data.as_bytes(), |_| panic!()).is_err());
+        }
+        assert!(read_stream(&b"data: [DONE]\n"[..], |_| panic!()).is_err());
     }
 }

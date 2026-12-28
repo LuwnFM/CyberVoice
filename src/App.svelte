@@ -2,133 +2,182 @@
   import {onMount} from 'svelte';
   import {invoke} from '@tauri-apps/api/core';
   import {listen} from '@tauri-apps/api/event';
-  import {createFlow} from './flow.js';
-  import './style.css';
+  import Icon from './Icon.svelte';
+  import {defaults,commands,capture,display} from './bindings.js';
 
-  const states = {idle:'Готово', recording:'Запись', recognizing:'Распознавание', translating:'Перевод', speaking:'Озвучка', stopping:'Остановка'};
-  let view = $state({phase:'idle',ru:'',en:'',error:'',elapsed:''});
-  let busy = $derived(view.phase !== 'idle');
-  let prefs = $state({input:'',output:'',voice:0,speed:1,slang:true,auto:false});
-  let inputs = $state([]), outputs = $state([]), keys = $state(false), pending = $state(false);
-  let holder = '';
-  let flow = createFlow(invoke, patch => Object.assign(view,patch));
-  function run(kind) {
-    return flow.run(kind,{...prefs,ru:view.ru.trim(),en:view.en.trim()});
+  const pages = [['keyboard','Управление'],['audio','Звук и речь'],['overlay','Оверлей']];
+  let prefs = $state(structuredClone(defaults));
+  let page = $state(0), editing = $state(-1), saving = $state(false);
+  let error = $state(''), note = $state(''), model = $state('Прогрев моделей');
+  let inputs = $state([]), outputs = $state([]), last = $state(null);
+  const barHeight=i=>2+Math.abs(Math.sin(i*1.9))* (5+36*Math.exp(-((i-17)**2)/35)+18*Math.exp(-((i-31)**2)/24));
+  let timer;
+  function show(s) {
+    note=s; clearTimeout(timer);
+    timer=setTimeout(()=>note='',3200);
   }
-  function hold(source) {
-    if (busy || holder) return;
-    holder=source;
-    run('record').finally(()=>holder='');
-  }
-  function release(source) {
-    if (holder === source) { holder=''; flow.release(); }
-  }
-  async function toggleKeys() {
-    pending=true;
+  async function save(change={},message='Настройки сохранены') {
+    saving=true;
+    const next={...$state.snapshot(prefs),...change};
     try {
-      await invoke('shortcuts',{enabled:!keys});
-      keys=!keys;
-      view.error='';
-    } catch(e) { keys=false; view.error=String(e); }
-    finally { pending=false; }
+      await invoke('configure',{settings:next});
+      prefs=next;
+      localStorage.setItem('voice-config',JSON.stringify(next));
+      error='';
+      if(message) show(message);
+    } catch(e) {
+      error=String(e);
+      if(editing>=0) await invoke('configure',{settings:$state.snapshot(prefs)}).catch(()=>{prefs.enabled=false;});
+    } finally {editing=-1; saving=false;}
+  }
+  async function edit(i) {
+    if(saving) return;
+    if(editing===i) return save({},'');
+    error=''; note=''; saving=true;
+    try {
+      await invoke('configure',{settings:{...$state.snapshot(prefs),enabled:false}});
+      editing=i;
+    } catch(e){error=String(e);}
+    finally {saving=false;}
+  }
+  function bind(e) {
+    if(editing<0) return;
+    e.preventDefault();
+    if(e.repeat || saving) return;
+    if(e.code==='Escape') return save({},'');
+    try {
+      const key=capture(e,editing,prefs.binds);
+      if(key) save({binds:prefs.binds.with(editing,key)});
+    } catch(e) {error=e.message;}
   }
   async function refresh() {
     try {
-      view.error='';
-      outputs=await invoke('devices',{input:false});
-      inputs=await invoke('devices',{input:true});
-    } catch(e) { view.error=String(e); }
+      [inputs,outputs]=await Promise.all([true,false].map(input=>invoke('devices',{input})));
+    } catch(e){error=String(e);}
+  }
+  async function panel(action) {
+    try {
+      await invoke('panel',{action});
+      if(action==='center') show('Положение сброшено');
+    }catch(e){error=String(e);}
   }
   onMount(()=>{
     try {
-      const saved=JSON.parse(localStorage.getItem('sound')||'{}');
-      for (const k of Object.keys(prefs)) if (typeof saved[k]===typeof prefs[k] && k!=='auto') prefs[k]=saved[k];
-    } catch {}
-    refresh();
-    const subs=[
-      listen('ptt',e=>{if(keys) e.payload ? hold('key') : release('key');}),
-      listen('cancel',()=>flow.cancel())
-    ];
-    return ()=>subs.forEach(sub=>sub.then(off=>off()));
+      const stored=JSON.parse(localStorage.getItem('voice-config') || localStorage.getItem('sound') || '{}');
+      for(const k of Object.keys(defaults)) if(k!=='binds' && typeof stored[k]===typeof defaults[k]) prefs[k]=stored[k];
+      if(Array.isArray(stored.binds)&&stored.binds.length===5&&stored.binds.every(k=>typeof k==='string')) prefs.binds=stored.binds;
+    }catch{}
+    save({},'').then(async()=>{
+      if(error){
+        const reason=error;
+        await save({enabled:false},'');
+        error=reason+' Горячие клавиши выключены.';
+      }
+      refresh();
+    });
+    invoke('warmup').then(()=>model='Модели готовы').catch(e=>{model='Проверьте модели'; error=String(e);});
+    const result=listen('report',e=>last=e.payload);
+    return ()=>{clearTimeout(timer);result.then(off=>off());};
   });
-  $effect(()=>{localStorage.setItem('sound',JSON.stringify({...prefs,auto:false}));});
-  function shortcut(e) {
-    if (e.key==='Escape') flow.cancel();
-    if (!busy && !e.repeat && e.key==='Enter' && e.ctrlKey && view.ru.trim()){
-      e.preventDefault(); run('send');
-    }
-  }
 </script>
+<svelte:window onkeydown={bind} onblur={()=>{if(editing>=0&&!saving)save({},'');}}/>
+{#snippet toggle(field,title)}
+  <button class="switch" role="switch" aria-label={title} aria-checked={prefs[field]} disabled={saving||editing>=0}
+    onclick={()=>save({[field]:!prefs[field]})}><span></span></button>
+{/snippet}
+{#snippet binding(i)}
 
-<svelte:window onkeydown={shortcut} onblur={()=>{if(holder==='pointer') flow.cancel();}}/>
-<div class="shell">
-  <header>
-    <div class="brand">
-      <svg width="35" height="38" viewBox="0 0 35 38" aria-hidden="true">
-        <path d="M3 15v8m7-15v22m7-27v32m7-24v16m7-12v8" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
-      </svg>
-      <h1>Cyber<span>Voice</span></h1>
-    </div>
-    <div class={["state",{live:busy}]} role="status"><i></i>{states[view.phase]}{view.elapsed ? ' · '+view.elapsed+' с':''}</div>
-  </header>
-
-  <div class="toolbar">
-    <label class="toggle"><input type="checkbox" bind:checked={prefs.slang} disabled={busy}/> Сленг Cyberpunk</label>
-    <button class="link" aria-pressed={keys} disabled={busy||pending} onclick={toggleKeys}>{keys?'Отключить':'Включить'} F8 / F9</button>
+  <div class={["binding",{learning:editing===i}]}>
+    <Icon name={commands[i][0]} />
+    <div><strong>{commands[i][1]}</strong><p>{commands[i][2]}</p></div>
+    <button aria-label={commands[i][1]+' · '+display(prefs.binds[i])} class="bind" disabled={saving} onclick={()=>edit(i)}>
+      {editing===i?'Нажмите…':display(prefs.binds[i])}
+    </button>
   </div>
-  <section class="pair">
-    <div class="pane">
-      <div class="row"><label for="ru"><b>RU</b> Русская реплика</label><small>{view.ru.length} / 400</small></div>
-      <textarea id="ru" lang="ru" maxlength="400" placeholder="Напиши фразу или зажми микрофон…" bind:value={view.ru} readonly={busy} oninput={()=>{view.en='';view.elapsed='';}}></textarea>
-      <div class="row">
-        <button class={["mic",{active:view.phase==="recording"}]} disabled={busy && view.phase!=='recording'}
-          onpointerdown={e=>{if(e.button===0){e.currentTarget.setPointerCapture(e.pointerId);hold('pointer');}}}
-          onpointerup={()=>release('pointer')} onlostpointercapture={()=>release('pointer')}
-          onpointercancel={()=>flow.cancel()}
-          onkeydown={e=>{if(e.key===' '||e.key==='Enter'){e.preventDefault();if(!e.repeat) hold('button');}}}
-          onkeyup={()=>release('button')} onblur={()=>release('button')}>
-          <svg width="16" height="18" viewBox="0 0 16 18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="5" y="1" width="6" height="10" rx="3"/><path d="M2 7v1a6 6 0 0 0 12 0V7M8 14v3"/></svg>
-          {view.phase==='recording'?'Отпусти для перевода':'Держи для записи'}
+{/snippet}
+<div class="desk">
+  <aside>
+    <div class="brand"><div class="mark"><Icon name="audio" size={27}/></div>CyberVoice</div>
+    <div class="label">Настройки</div>
+    <nav>
+      {#each pages as item,i}
+        <button class={{chosen:page===i}} disabled={editing>=0} onclick={()=>{page=i;error='';note='';}}>
+          <Icon name={item[0]} size={19}/>{item[1]}
         </button>
-        <button disabled={busy || !view.ru.trim()} onclick={()=>run('translate')}>Перевести</button>
-      </div>
+      {/each}
+    </nav>
+    <div class="aside-tail">
+      <svg class="wave" viewBox="0 0 170 55" aria-hidden="true">
+        {#each Array(48) as _,i}
+          <path stroke="currentColor" stroke-width="1.6" d={'M'+(2+i*3.5)+' '+(27-barHeight(i)/2)+'v'+barHeight(i)}/>
+        {/each}
+      </svg>
+      <div class="statusline"><i class={{warn:model!=='Модели готовы'}}></i>{model}</div>
+      <div class="fine">Локально · CPU</div>
     </div>
-    <div class="pane out">
-      <div class="row"><label for="en"><b>EN</b> Перевод</label>
-        <button class="link" disabled={busy||!view.en.trim()} onclick={()=>run('speak')}>▷ Озвучить EN</button>
-      </div>
-      <textarea id="en" lang="en" maxlength="900" placeholder="Здесь можно поправить перевод перед озвучкой" bind:value={view.en} readonly={busy}></textarea>
-      <button class="primary" disabled={busy || !view.ru.trim()} onclick={()=>run('send')}>Перевести и озвучить <kbd>Ctrl ↵</kbd></button>
-    </div>
-  </section>
-  <div class="row status">
-    {#if view.error}<span role="alert">{view.error}</span>
-    {:else if busy}<span>{view.phase==='recording'?'До 30 секунд. Отпусти кнопку, когда закончишь.':'Первый запуск моделей может занять время.'}</span>
-    {:else}<span>{keys?'F8 — держать для записи · F9 — стоп во всех окнах':'Микрофон включается только на время записи.'}</span>{/if}
-    <button class="stop" disabled={!busy} onclick={flow.cancel}>■ Стоп</button>
-  </div>
-  <section class="settings">
-    <div class="row"><h2>Звук</h2><button class="link" disabled={busy} onclick={refresh}>Обновить устройства</button></div>
-    <div class="grid">
-      {#each ['input','output'] as key}
-        <label>{key==='input'?'Микрофон':'Куда озвучивать'}
-          <select bind:value={prefs[key]} disabled={busy}>
-            <option value="">По умолчанию в Windows</option>
-            {#if prefs[key] && !(key==="input"?inputs:outputs).includes(prefs[key])}<option value={prefs[key]}>Недоступно · {prefs[key]}</option>{/if}
-            {#each (key==="input"?inputs:outputs) as device}<option value={device}>{device}</option>{/each}
+    <div class="credit">LuwnFM <span>0.1.0</span></div>
+  </aside>
+  <div class="content">
+    <header>
+      <h1>{pages[page][1]}</h1>
+      <button class="primary" disabled={editing>=0||saving} onclick={()=>panel('open')}><Icon name="open" size={16}/>Открыть оверлей</button>
+    </header>
+    {#if page===0}
+      <section>
+        <div class="section-title"><h2>Горячие клавиши</h2>{@render toggle('enabled','Глобальные горячие клавиши')}</div>
+        {#each [0,1,2,3] as i}{@render binding(i)}{/each}
+      </section>
+      <section>
+        <div class="section-title"><h2>Голосовой чат</h2>{@render toggle('ptt','Удерживать кнопку голосового чата')}</div>
+        {@render binding(4)}
+        <p class="explain">{prefs.ptt?'После подтверждения клавиша удерживается на время озвучки в Cyberpunk 2077.':'Автонажатие выключено. Звук пойдёт только на выбранный выход.'}</p>
+      </section>
+    {:else if page===1}
+      <section>
+        <div class="section-title"><h2>Аудиоустройства</h2><button class="flat" onclick={refresh}><Icon name="reset" size={15}/>Обновить</button></div>
+        {#each ['input','output'] as field}
+          <label class="line"><Icon name={field==='input'?'mic':'headset'}/>{field==='input'?'Микрофон':'Выход звука'}
+            <select value={prefs[field]} disabled={saving} onchange={e=>save({[field]:e.currentTarget.value})}>
+              <option value="">По умолчанию в Windows</option>
+              {#if prefs[field]&&!(field==="input"?inputs:outputs).includes(prefs[field])}<option value={prefs[field]}>Недоступно · {prefs[field]}</option>{/if}
+              {#each [...new Set(field==='input'?inputs:outputs)] as d}<option value={d}>{d}</option>{/each}
+            </select>
+          </label>
+        {/each}
+        <p class="explain">Для передачи в игру выберите CABLE Input здесь и CABLE Output как микрофон в игре.</p>
+      </section>
+      <section>
+        <div class="section-title"><h2>Английская речь</h2></div>
+        <label class="line"><Icon name="audio"/>Голос Kokoro
+          <select value={prefs.voice} disabled={saving} onchange={e=>save({voice:Number(e.currentTarget.value)})}>
+            {#each Array(11) as _,i}<option value={i}>Голос {i+1}</option>{/each}
           </select>
         </label>
-      {/each}
-      <label>Голос Kokoro
-        <select bind:value={prefs.voice} disabled={busy}>
-          {#each Array(11) as _,i}<option value={i}>Голос {i+1}</option>{/each}
-        </select>
-      </label>
-      <label>Темп · {prefs.speed.toFixed(2)}×
-        <input type="range" min="0.75" max="1.35" step="0.05" bind:value={prefs.speed} disabled={busy}/>
-      </label>
-    </div>
-    <label class="toggle"><input type="checkbox" bind:checked={prefs.auto} disabled={busy}/> Озвучивать сразу после записи</label>
-  </section>
-  <footer>Локально · CPU <span>LuwnFM &nbsp; / &nbsp; 0.1.0</span></footer>
+        <label class="line"><Icon name="arrow"/>Темп · {prefs.speed.toFixed(2)}×
+          <input type="range" min="0.75" max="1.35" step="0.05" value={prefs.speed}
+            oninput={e=>prefs.speed=Number(e.currentTarget.value)} onchange={()=>save()}/>
+        </label>
+        <div class="line"><Icon name="type"/>Сленг Cyberpunk {@render toggle('slang','Сленг Cyberpunk')}</div>
+      </section>
+    {:else}
+      <section>
+        <div class="section-title"><h2>Игровое окно</h2><button class="flat" onclick={()=>panel('center')}><Icon name="move" size={16}/>По центру</button></div>
+        <div class="line"><Icon name="overlay"/>Скрывать после озвучки {@render toggle('hide','Скрывать после озвучки')}</div>
+        <p class="explain">Перетащите окно за верхнюю полосу. Положение сохранится. Для игры выберите оконный режим без рамки.</p>
+      </section>
+      <section>
+        <div class="section-title"><h2>Как передать реплику</h2></div>
+        <ol>
+          <li>Нажмите <kbd>{display(prefs.binds[0])}</kbd>, напишите по-русски и нажмите Enter. Для диктовки удерживайте <kbd>{display(prefs.binds[1])}</kbd>.</li>
+          <li>Проверьте английский текст. Его можно отредактировать перед озвучкой.</li>
+          <li>Нажмите <kbd>{display(prefs.binds[2])}</kbd> для передачи или <kbd>{display(prefs.binds[3])}</kbd> для отмены.</li>
+        </ol>
+      </section>
+      {#if last}<p class="report">{last}</p>{/if}
+    {/if}
+    <footer>
+      <span class={{error}} role="status">{error||(editing>=0?'Нажмите клавишу или сочетание · Esc для отмены':note || (page===0?'Нажмите на клавишу, чтобы изменить её.':'Изменения сохраняются автоматически.'))}</span>
+      {#if page===0}<button class="flat" disabled={saving||editing>=0} onclick={()=>save({binds:defaults.binds})}><Icon name="reset" size={15}/>Сбросить клавиши</button>{/if}
+    </footer>
+  </div>
 </div>

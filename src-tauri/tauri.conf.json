@@ -1,20 +1,67 @@
 {
-  "$schema":"https://schema.tauri.app/config/2",
-  "productName":"CyberVoice",
-  "version":"0.1.0",
-  "identifier":"dev.luwnfm.cybervoice",
-  "build":{
-    "beforeDevCommand":"npm run dev",
-    "devUrl":"http://127.0.0.1:1420",
-    "beforeBuildCommand":"npm run build",
-    "frontendDist":"../dist"
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CyberVoice",
+  "version": "0.1.0",
+  "identifier": "dev.luwnfm.cybervoice",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
   },
-  "app":{
-    "windows":[{"title":"CyberVoice","width":880,"height":700,"minWidth":590,"minHeight":590,"theme":"Dark"}],
-    "security":{
-      "csp":"default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
-      "capabilities":[{"identifier":"desktop","windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten"]}]
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "CyberVoice  ·  Настройки",
+        "width": 928,
+        "height": 676,
+        "minWidth": 810,
+        "minHeight": 620,
+        "theme": "Dark",
+        "center": true
+      },
+      {
+        "label": "overlay",
+        "title": "CyberVoice  ·  Перевод",
+        "url": "index.html?overlay",
+        "width": 536,
+        "height": 262,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "visible": false,
+        "focus": false,
+        "shadow": false,
+        "center": true,
+        "theme": "Dark"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
+      "capabilities": [
+        {
+          "identifier": "desktop",
+          "windows": [
+            "main",
+            "overlay"
+          ],
+          "permissions": [
+            "core:event:allow-listen",
+            "core:event:allow-unlisten"
+          ]
+        }
+      ]
     }
   },
-  "bundle":{"active":false,"icon":["icons/icon.ico","icons/icon.png"]}
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
 }

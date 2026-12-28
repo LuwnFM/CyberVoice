@@ -12,6 +12,7 @@ sherpa-onnx = "=1.13.8"
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.15.3"
+windows-sys = {version = "0.61.2", features = ["Win32_Foundation","Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging","Win32_System_Threading"]}
 tauri = {version = "2", features=[]}
 tauri-plugin-global-shortcut = "2"
 

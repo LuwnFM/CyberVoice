@@ -1,10 +1,14 @@
 use crate::audio::{self, Control};
+use crate::{
+    radio,
+    windows::{self, Desktop},
+};
 use cybervoice::{Engine, Result};
-use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
+use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst, mpsc};
+use std::time::Instant;
 use tauri::{Emitter, Manager, State};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-struct App {
+pub struct App {
     engine: Arc<Mutex<Engine>>,
     control: Mutex<Arc<Control>>,
 }
@@ -23,29 +27,20 @@ fn finish(app: State<App>, cancel: bool) {
     let job = app.control.lock().unwrap();
     if cancel {
         job.cancelled.store(true, SeqCst);
+        radio::release();
     }
+    job.start.get_or_init(Instant::now);
     job.released.store(true, SeqCst);
 }
-#[tauri::command]
-fn shortcuts(handle: tauri::AppHandle, enabled: bool) -> Result<()> {
-    let keys = handle.global_shortcut();
-    keys.unregister_all().map_err(|e| e.to_string())?;
-    if enabled {
-        keys.on_shortcut("F8", |app, _, event| {
-            let _ = app.emit("ptt", event.state == ShortcutState::Pressed);
-        })
-        .map_err(|e| format!("F8 занята: {e}"))?;
-        if let Err(e) = keys.on_shortcut("F9", |app, _, event| {
-            if event.state == ShortcutState::Pressed {
-                let _ = app.emit("cancel", ());
-            }
-        }) {
-            let _ = keys.unregister_all();
-            return Err(format!("F9 занята: {e}"));
-        }
+impl App {
+    pub fn stop(&self) {
+        let job = self.control.lock().unwrap();
+        job.cancelled.store(true, SeqCst);
+        job.released.store(true, SeqCst);
+        radio::release();
     }
-    Ok(())
 }
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Task {
@@ -56,7 +51,14 @@ enum Task {
         text: String,
         slang: bool,
     },
-    Speak {
+    Prepare {
+        text: String,
+        voice: i32,
+        speed: f32,
+    },
+    Render {
+        id: u32,
+        transmit: bool,
         text: String,
         voice: i32,
         speed: f32,
@@ -64,30 +66,103 @@ enum Task {
     },
 }
 #[tauri::command]
-async fn process(app: State<'_, App>, task: Task) -> Result<String> {
+async fn warmup(app: State<'_, App>) -> Result<()> {
+    let engine = app.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .lock()
+            .map_err(|_| "Перезапустите приложение")?
+            .warmup()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn process(
+    handle: tauri::AppHandle,
+    app: State<'_, App>,
+    task: Task,
+) -> Result<serde_json::Value> {
     let job = app.control.lock().unwrap().clone();
+    let radio_key = if matches!(&task, Task::Render { transmit: true, .. }) {
+        let desktop = handle.state::<Desktop>();
+        let config = desktop.settings.lock().unwrap();
+        let prefs = config
+            .as_ref()
+            .filter(|c| c.ptt)
+            .ok_or("Передача отключена")?;
+        radio::foreground_game().ok_or("Сначала переключитесь в Cyberpunk 2077")?;
+        Some(radio::virtual_key(&prefs.binds[4])?)
+    } else {
+        None
+    };
     let engine = app.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
         job.check()?;
-        let mut engine = engine.lock().map_err(|_| "Перезапустите приложение")?;
-        job.check()?;
+        let locked = || {
+            engine
+                .lock()
+                .map_err(|_| "Перезапустите приложение".to_owned())
+        };
         match task {
             Task::Record { device } => {
-                let (rate, pcm) = audio::capture(&device, &job)?;
-                engine.recognize(rate, &pcm)
+                let mut guard = locked()?;
+                let ru = audio::capture(&device, &job, &mut guard)?;
+                Ok(ru.into())
             }
-            Task::Translate { text, slang } => engine.translate(&text, slang),
-            Task::Speak {
+            Task::Translate { text, slang } => {
+                let mut guard = locked()?;
+                job.check()?;
+                Ok(guard.translate(&text, slang)?.into())
+            }
+            Task::Prepare { text, voice, speed } => {
+                let mut guard = locked()?;
+                job.check()?;
+                guard.synthesize(&text, voice, speed)?;
+                Ok(serde_json::Value::Null)
+            }
+            Task::Render {
+                id,
+                transmit: _,
                 text,
                 voice,
                 speed,
                 device,
-            } => {
-                let (rate, pcm) = engine.synthesize(&text, voice, speed)?;
-                job.check()?;
-                audio::play(&device, rate, pcm, &job)?;
-                Ok(String::new())
-            }
+            } => std::thread::scope(|scope| {
+                job.start.get_or_init(Instant::now);
+                let (tx, rx) = mpsc::channel();
+                let cancel = job.cancelled.clone();
+
+                let producer = scope.spawn(move || {
+                    let mut guard = locked()?;
+                    if cancel.load(SeqCst) {
+                        return Err("Отменено".to_owned());
+                    }
+                    let result = guard.render(&text, None, voice, speed, tx, cancel.clone());
+                    drop(guard);
+                    if result.is_err() {
+                        cancel.store(true, SeqCst);
+                    }
+                    result
+                });
+                let played = audio::play(&device, rx, &job, radio_key, |ms| {
+                    let _ = handle.emit_to("overlay", "onset", (id, ms));
+                });
+                if played.is_err() {
+                    job.cancelled.store(true, SeqCst);
+                }
+                let result = producer.join().map_err(|_| "Ошибка движка")?;
+                if let Err(e) = &played
+                    && e != "Отменено"
+                    && e != "Нет звука"
+                {
+                    return Err(e.clone());
+                }
+                let metrics = result?;
+                let first = played?;
+                Ok(serde_json::json!({"metrics":metrics,"first":first}))
+            }),
         }
     })
     .await
@@ -108,19 +183,46 @@ pub fn run() {
     };
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(Desktop::default())
+        .setup(|app| {
+            if let Some(w) = app.get_webview_window("overlay") {
+                windows::restore_position(&w);
+            }
+            Ok(())
+        })
+        .on_window_event(|w, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                w.state::<App>().stop();
+                if w.label() == "overlay" {
+                    api.prevent_close();
+                    let _ = w.emit_to("overlay", "action", ("stop", true));
+                    let _ = w.hide();
+                } else {
+                    w.app_handle().exit(0);
+                }
+            }
+        })
         .manage(App {
             engine: Arc::new(Mutex::new(Engine::new(root))),
             control: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
-            begin, finish, process, devices, shortcuts
+            begin,
+            finish,
+            process,
+            devices,
+            windows::panel,
+            windows::options,
+            windows::configure,
+            windows::report,
+            warmup
         ])
         .build(tauri::generate_context!())
         .expect("CyberVoice")
         .run(|handle, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 let state = handle.state::<App>();
-                state.control.lock().unwrap().cancelled.store(true, SeqCst);
+                state.stop();
                 // Tauri may exit without dropping managed state. Reap llama-server.
                 if let Ok(mut engine) = state.engine.lock() {
                     *engine = Engine::new(Default::default());

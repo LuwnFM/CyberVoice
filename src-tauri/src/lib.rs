@@ -1,9 +1,9 @@
+mod pipeline;
 mod translation;
-use sherpa_onnx::{
-    GenerationConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTts, OfflineTtsConfig,
-};
+pub use pipeline::{Chunk, Metrics};
+use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineTts, OfflineTtsConfig};
 use std::path::{Path, PathBuf};
-use translation::Translator;
+use std::sync::{Arc, atomic::AtomicBool, mpsc};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub fn validate(s: &str, limit: usize) -> Result<()> {
@@ -25,36 +25,71 @@ fn required(dir: &Path, file: &str) -> Result<Option<String>> {
     Ok(Some(path.to_string_lossy().into()))
 }
 
+fn threads(stage: &str, fallback: i32, max: i32) -> i32 {
+    std::env::var(format!("CYBERVOICE_{stage}_THREADS"))
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|n| (1..=max).contains(n))
+        .unwrap_or(fallback)
+}
+
 pub struct Engine {
     root: PathBuf,
-    translator: Option<Translator>,
+    mt: pipeline::Translations,
     recognizer: Option<OfflineRecognizer>,
-    speaker: Option<OfflineTts>,
+    voice: pipeline::Voice,
 }
+
 impl Engine {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            translator: None,
+            mt: Default::default(),
             recognizer: None,
-            speaker: None,
+            voice: Default::default(),
         }
     }
+
+    pub fn warmup(&mut self) -> Result<()> {
+        self.translate("Добрый вечер.", false)?;
+        self.synthesize("Ready.", 0, 1.0)?;
+        if self.root.join("models").join(ASR).is_dir() {
+            self.load_asr()?;
+            // Exercise the decoder without opening a device or keeping audio.
+            let _ = self.recognize(16000, &[0.002; 8000]);
+        }
+        Ok(())
+    }
+
     pub fn translate(&mut self, ru: &str, cyberpunk: bool) -> Result<String> {
-        validate(ru, 400)?;
-        if self.translator.is_none() {
-            self.translator = Some(Translator::start(&self.root)?);
-        }
-        let result = self
-            .translator
-            .as_ref()
-            .unwrap()
-            .translate(ru.trim(), cyberpunk);
-        if result.is_err() {
-            self.translator = None;
-        }
-        result
+        self.mt.run(&self.root, ru, cyberpunk, |_| Ok(()))
     }
+
+    pub fn render(
+        &mut self,
+        text: &str,
+        translate: Option<bool>,
+        voice: i32,
+        speed: f32,
+        output: mpsc::Sender<Chunk>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Metrics> {
+        let sink = pipeline::Sink {
+            voice,
+            speed,
+            output,
+            cancel,
+        };
+        pipeline::render(
+            &self.root,
+            &mut self.mt,
+            &mut self.voice,
+            text,
+            translate,
+            sink,
+        )
+    }
+
     pub fn recognize(&mut self, rate: i32, pcm: &[f32]) -> Result<String> {
         if !(8000..=192000).contains(&rate)
             || pcm.len() < rate as usize / 5
@@ -63,24 +98,7 @@ impl Engine {
         {
             return Err("Не слышно речи. Проверьте микрофон и повторите.".into());
         }
-        if self.recognizer.is_none() {
-            let dir = self.root.join("models").join(ASR);
-            let mut cfg = OfflineRecognizerConfig::default();
-            let m = &mut cfg.model_config;
-            m.num_threads = 3;
-            m.provider = Some("cpu".into());
-            m.model_type = Some("nemo_transducer".into());
-            m.tokens = required(&dir, "tokens.txt")?;
-            required(&dir, "encoder.int8.weights")?;
-            m.transducer.encoder = required(&dir, "encoder.int8.onnx")?;
-            m.transducer.decoder = required(&dir, "decoder.int8.onnx")?;
-            m.transducer.joiner = required(&dir, "joiner.int8.onnx")?;
-            self.recognizer = OfflineRecognizer::create(&cfg);
-        }
-        let asr = self
-            .recognizer
-            .as_ref()
-            .ok_or("Не удалось открыть Parakeet")?;
+        let asr = self.load_asr()?;
         let stream = asr.create_stream();
         stream.accept_waveform(rate, pcm);
         asr.decode(&stream);
@@ -94,43 +112,70 @@ impl Engine {
         validate(&text, 400)?;
         Ok(text.trim().to_owned())
     }
-    pub fn synthesize(&mut self, text: &str, voice: i32, speed: f32) -> Result<(u32, Vec<f32>)> {
-        validate(text, 900)?;
-        if !(0.75..=1.35).contains(&speed) || !text.chars().any(|c| c.is_ascii_alphanumeric()) {
-            return Err("Проверьте английский текст и скорость".into());
+
+    fn load_asr(&mut self) -> Result<&OfflineRecognizer> {
+        if self.recognizer.is_none() {
+            let dir = self.root.join("models").join(ASR);
+            let mut cfg = OfflineRecognizerConfig::default();
+            let m = &mut cfg.model_config;
+            m.num_threads = threads("ASR", 3, 4);
+            m.provider = Some("cpu".into());
+            m.model_type = Some("nemo_transducer".into());
+            m.tokens = required(&dir, "tokens.txt")?;
+            required(&dir, "encoder.int8.weights")?;
+            m.transducer.encoder = required(&dir, "encoder.int8.onnx")?;
+            m.transducer.decoder = required(&dir, "decoder.int8.onnx")?;
+            m.transducer.joiner = required(&dir, "joiner.int8.onnx")?;
+            self.recognizer = OfflineRecognizer::create(&cfg);
         }
-        if self.speaker.is_none() {
-            let dir = self.root.join("models").join(TTS);
+        self.recognizer
+            .as_ref()
+            .ok_or("Не удалось открыть Parakeet".into())
+    }
+
+    pub fn synthesize(&mut self, text: &str, voice: i32, speed: f32) -> Result<(u32, Vec<f32>)> {
+        let (output, rx) = mpsc::channel();
+        let sink = pipeline::Sink {
+            voice,
+            speed,
+            output,
+            cancel: Arc::default(),
+        };
+        self.voice.say(&self.root, text, &sink)?;
+        drop(sink);
+        let mut rate = 0;
+        let mut samples = Vec::new();
+        for chunk in rx {
+            rate = chunk.rate;
+            samples.extend_from_slice(&chunk.samples);
+        }
+        Ok((rate, samples))
+    }
+}
+
+impl pipeline::Voice {
+    fn load(&mut self, root: &Path, voice: i32) -> Result<&OfflineTts> {
+        if self.model.is_none() {
+            let dir = root.join("models").join(TTS);
             let mut cfg = OfflineTtsConfig {
                 max_num_sentences: 1,
                 silence_scale: 0.2,
                 ..Default::default()
             };
-            cfg.model.num_threads = 3;
+            cfg.model.num_threads = threads("TTS", 4, 4);
             cfg.model.provider = Some("cpu".into());
             let k = &mut cfg.model.kokoro;
             k.model = required(&dir, "model.int8.onnx")?;
             k.tokens = required(&dir, "tokens.txt")?;
             k.voices = required(&dir, "voices.bin")?;
             k.data_dir = required(&dir, "espeak-ng-data")?;
-            self.speaker = OfflineTts::create(&cfg);
+            self.model = OfflineTts::create(&cfg);
         }
-        let tts = self.speaker.as_ref().ok_or("Не удалось открыть Kokoro")?;
+        let tts = self.model.as_ref().ok_or("Не удалось открыть Kokoro")?;
         if !(0..tts.num_speakers()).contains(&voice) {
             return Err("Нет выбранного голоса".into());
         }
-        let options = GenerationConfig {
-            sid: voice,
-            speed,
-            ..Default::default()
-        };
-        let result = tts
-            .generate_with_config(text, &options, None::<fn(&[f32], f32) -> bool>)
-            .ok_or("Ошибка синтеза")?;
-        if result.samples().is_empty() || result.sample_rate() < 8000 {
-            return Err("Нет звука".into());
-        }
-        Ok((result.sample_rate() as u32, result.samples().to_vec()))
+        Ok(tts)
     }
 }
 
@@ -145,7 +190,9 @@ mod tests {
         assert!(engine.synthesize("ab\0cd", 0, 1.0).is_err());
         assert!(engine.synthesize("Привет", 0, 1.0).is_err());
         assert!(
-            engine.translator.is_none() && engine.speaker.is_none() && engine.recognizer.is_none()
+            engine.mt.server.is_none()
+                && engine.voice.model.is_none()
+                && engine.recognizer.is_none()
         );
     }
 }

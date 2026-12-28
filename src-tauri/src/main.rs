@@ -14,3 +14,8 @@ fn main() {
         "CyberVoice desktop requires Windows. Use cargo run --example probe for a local model check."
     );
 }
+
+#[cfg(windows)]
+mod radio;
+#[cfg(windows)]
+mod windows;

@@ -2,11 +2,12 @@ use cpal::{
     Device, SampleFormat, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
-use cybervoice::Result;
+use cybervoice::{Chunk, Engine, Result};
 use std::{
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        mpsc::{Receiver, TryRecvError},
     },
     thread::sleep,
     time::{Duration, Instant},
@@ -15,7 +16,8 @@ use std::{
 #[derive(Default)]
 pub struct Control {
     pub released: AtomicBool,
-    pub cancelled: AtomicBool,
+    pub cancelled: Arc<AtomicBool>,
+    pub start: OnceLock<Instant>,
     failed: AtomicBool,
 }
 impl Control {
@@ -77,7 +79,7 @@ fn select(name: &str, input: bool) -> Result<(Device, StreamConfig)> {
     Ok((d, cfg.into()))
 }
 
-pub fn capture(name: &str, job: &Arc<Control>) -> Result<(i32, Vec<f32>)> {
+pub fn capture(name: &str, job: &Arc<Control>, engine: &mut Engine) -> Result<String> {
     job.check()?;
     let (device, cfg) = select(name, true)?;
     let rate = cfg.sample_rate.0 as usize;
@@ -86,10 +88,14 @@ pub fn capture(name: &str, job: &Arc<Control>) -> Result<(i32, Vec<f32>)> {
     let buffer = Arc::new(Mutex::new(Vec::with_capacity(limit)));
     let write = buffer.clone();
     let failure = job.clone();
+    let recording = job.clone();
     let stream = device
         .build_input_stream(
             &cfg,
             move |data: &[f32], _| {
+                if recording.released.load(SeqCst) {
+                    return;
+                }
                 if let Ok(mut pcm) = write.lock() {
                     let n = limit - pcm.len();
                     pcm.extend(
@@ -105,61 +111,163 @@ pub fn capture(name: &str, job: &Arc<Control>) -> Result<(i32, Vec<f32>)> {
         .map_err(error)?;
     stream.play().map_err(error)?;
     let start = Instant::now();
+    let mut checked = 0;
+    let mut last_sound = 0;
+    let mut attempted = 0;
+    let mut preview = None;
     while !job.released.load(SeqCst) {
         job.check()?;
         if start.elapsed() > Duration::from_secs(30) {
             return Err("Лимит записи 30 с. Повторите короче.".into());
+        }
+        // Speculate once per pause, at most once per second of new input.
+        // Never translate or send tentative speech. The capture callback keeps
+        // recording while the recognizer runs and stops accepting data on release.
+        let snapshot = {
+            let pcm = buffer.lock().map_err(error)?;
+            if let Some(i) = pcm[checked..].iter().rposition(|v| v.abs() >= 0.003) {
+                last_sound = checked + i + 1;
+            }
+            checked = pcm.len();
+            if last_sound > attempted
+                && checked >= attempted + rate
+                && checked - last_sound >= rate / 6
+            {
+                attempted = checked;
+                Some(pcm.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(pcm) = snapshot {
+            preview = engine
+                .recognize(rate as i32, &pcm)
+                .ok()
+                .map(|ru| (pcm.len(), ru));
         }
         sleep(Duration::from_millis(8));
     }
     drop(stream);
     job.check()?;
     let pcm = std::mem::take(&mut *buffer.lock().map_err(error)?);
-    Ok((rate as i32, pcm))
+    if pcm.len() == limit {
+        return Err("Лимит записи 30 с. Повторите короче.".into());
+    }
+    if let Some((end, ru)) = preview
+        && pcm[end..].iter().all(|v| v.abs() < 0.001)
+    {
+        return Ok(ru);
+    }
+    engine.recognize(rate as i32, &pcm)
 }
 
-pub fn play(name: &str, rate: u32, samples: Vec<f32>, job: &Arc<Control>) -> Result<()> {
+pub fn play(
+    name: &str,
+    chunks: Receiver<Chunk>,
+    job: &Arc<Control>,
+    radio_key: Option<u16>,
+    mut onset: impl FnMut(u64),
+) -> Result<u64> {
     job.check()?;
     let (device, cfg) = select(name, false)?;
     let channels = cfg.channels as usize;
-    let step = rate as f64 / cfg.sample_rate.0 as f64;
-    let timeout = Duration::from_secs_f64(samples.len() as f64 / rate as f64 + 4.);
-    let mut pos = 0.;
+    let hz = cfg.sample_rate.0 as f64;
+    let start = *job.start.get_or_init(Instant::now);
+    let first = Arc::new(AtomicU64::new(0));
+    let mark = first.clone();
     let done = Arc::new(AtomicBool::new(false));
     let end = done.clone();
     let failure = job.clone();
     let interrupt = job.clone();
+    // Do not open the game mic during model loading or before any PCM exists.
+    let first_chunk = loop {
+        job.check()?;
+        match chunks.recv_timeout(Duration::from_millis(12)) {
+            Ok(chunk) => break chunk,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("Нет звука".into()),
+            Err(_) => continue,
+        }
+    };
+    let mut current = Some(first_chunk);
+    let mut pos = 0.0_f64;
+    let mut drained = 0;
+    let ready = Arc::new(AtomicBool::new(false));
+    let enabled = ready.clone();
     let stream = device
         .build_output_stream(
             &cfg,
             move |data: &mut [f32], _| {
-                if interrupt.cancelled.load(SeqCst) {
-                    data.fill(0.);
+                data.fill(0.);
+                if !enabled.load(SeqCst) || interrupt.cancelled.load(SeqCst) {
                     return;
                 }
-                for frame in data.chunks_exact_mut(channels) {
+                let frames = data.len() / channels;
+                for (offset, frame) in data.chunks_exact_mut(channels).enumerate() {
+                    if current.is_none() {
+                        match chunks.try_recv() {
+                            Ok(chunk) => current = Some(chunk),
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                // Let the final WASAPI buffers drain before dropping the stream.
+                                drained += frames - offset;
+                                if drained > (hz * 0.15) as usize {
+                                    end.store(true, SeqCst);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    let chunk = current.as_ref().unwrap();
                     let i = pos as usize;
-                    let a = samples.get(i).copied().unwrap_or_default();
-                    let b = samples.get(i + 1).copied().unwrap_or_default();
-                    frame.fill((a + (b - a) * ((pos - i as f64) as f32)).clamp(-1., 1.));
-                    pos += step;
-                }
-                if pos > samples.len() as f64 + rate as f64 * 0.15 {
-                    end.store(true, SeqCst);
+                    let a = chunk.samples[i];
+                    let b = chunk.samples.get(i + 1).copied().unwrap_or(a);
+                    let value = (a + (b - a) * ((pos - i as f64) as f32)).clamp(-1., 1.);
+                    frame.fill(value);
+                    if value.abs() > 0.003 && mark.load(SeqCst) == 0 {
+                        let ms = start.elapsed().as_millis() as u64;
+                        mark.store(ms + (offset as f64 * 1000. / hz) as u64 + 1, SeqCst);
+                    }
+                    pos += chunk.rate as f64 / hz;
+                    if pos >= chunk.samples.len() as f64 {
+                        pos = 0.;
+                        current = None;
+                    }
                 }
             },
             move |_| failure.failed.store(true, SeqCst),
             None,
         )
         .map_err(error)?;
+    let guard = radio_key
+        .map(|vk| crate::radio::Transmission::start(vk, job))
+        .transpose()?;
+    if let Some(tx) = &guard {
+        for _ in 0..10 {
+            sleep(Duration::from_millis(10));
+            job.check()?;
+            tx.check()?;
+        }
+    }
+    job.check()?;
     stream.play().map_err(error)?;
-    let start = Instant::now();
+    ready.store(true, SeqCst);
+    let opened = Instant::now();
+    let mut reported = false;
     while !done.load(SeqCst) {
         job.check()?;
-        if start.elapsed() > timeout {
+        if let Some(tx) = &guard {
+            tx.check()?;
+        }
+        let ms = first.load(SeqCst);
+        if ms > 0 && !reported {
+            onset(ms - 1);
+            reported = true;
+        }
+        if opened.elapsed() > Duration::from_secs(300) {
             return Err("Выход не отвечает".into());
         }
-        sleep(Duration::from_millis(10));
+        sleep(Duration::from_millis(8));
     }
-    Ok(())
+    job.check()?;
+    first.load(SeqCst).checked_sub(1).ok_or("Нет звука".into())
 }
