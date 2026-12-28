@@ -79,7 +79,7 @@ fn select(name: &str, input: bool) -> Result<(Device, StreamConfig)> {
     Ok((d, cfg.into()))
 }
 
-pub fn capture(name: &str, job: &Arc<Control>, engine: &mut Engine) -> Result<String> {
+pub fn capture(name: &str, job: &Arc<Control>, engine: &mut Engine, slang: bool) -> Result<String> {
     job.check()?;
     let (device, cfg) = select(name, true)?;
     let rate = cfg.sample_rate.0 as usize;
@@ -141,7 +141,7 @@ pub fn capture(name: &str, job: &Arc<Control>, engine: &mut Engine) -> Result<St
         };
         if let Some(pcm) = snapshot {
             preview = engine
-                .recognize(rate as i32, &pcm)
+                .recognize_with_slang(rate as i32, &pcm, slang)
                 .ok()
                 .map(|ru| (pcm.len(), ru));
         }
@@ -158,7 +158,7 @@ pub fn capture(name: &str, job: &Arc<Control>, engine: &mut Engine) -> Result<St
     {
         return Ok(ru);
     }
-    engine.recognize(rate as i32, &pcm)
+    engine.recognize_with_slang(rate as i32, &pcm, slang)
 }
 
 pub fn play(

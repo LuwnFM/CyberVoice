@@ -75,7 +75,7 @@
       }
       refresh();
     });
-    invoke('warmup').then(()=>model='Модели готовы').catch(e=>{model='Проверьте модели'; error=String(e);});
+    invoke('warmup',{slang:prefs.slang}).then(()=>model='Модели готовы').catch(e=>{model='Проверьте модели'; error=String(e);});
     const result=listen('report',e=>last=e.payload);
     return ()=>{clearTimeout(timer);result.then(off=>off());};
   });
@@ -157,7 +157,7 @@
           <input type="range" min="0.75" max="1.35" step="0.05" value={prefs.speed}
             oninput={e=>prefs.speed=Number(e.currentTarget.value)} onchange={()=>save()}/>
         </label>
-        <div class="line"><Icon name="type"/>Сленг Cyberpunk {@render toggle('slang','Сленг Cyberpunk')}</div>
+        <div class="line"><Icon name="type"/>Сленг Cyberpunk · диктовка и перевод {@render toggle('slang','Сленг Cyberpunk')}</div>
       </section>
     {:else}
       <section>

@@ -1,4 +1,5 @@
 mod pipeline;
+mod slang;
 mod translation;
 pub use pipeline::{Chunk, Metrics};
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineTts, OfflineTtsConfig};
@@ -36,7 +37,7 @@ fn threads(stage: &str, fallback: i32, max: i32) -> i32 {
 pub struct Engine {
     root: PathBuf,
     mt: pipeline::Translations,
-    recognizer: Option<OfflineRecognizer>,
+    recognizer: Option<(bool, OfflineRecognizer)>,
     voice: pipeline::Voice,
 }
 
@@ -51,12 +52,16 @@ impl Engine {
     }
 
     pub fn warmup(&mut self) -> Result<()> {
+        self.warmup_with_slang(true)
+    }
+
+    pub fn warmup_with_slang(&mut self, slang: bool) -> Result<()> {
         self.translate("Добрый вечер.", false)?;
         self.synthesize("Ready.", 0, 1.0)?;
         if self.root.join("models").join(ASR).is_dir() {
-            self.load_asr()?;
+            self.load_asr(slang)?;
             // Exercise the decoder without opening a device or keeping audio.
-            let _ = self.recognize(16000, &[0.002; 8000]);
+            let _ = self.recognize_with_slang(16000, &[0.002; 8000], slang);
         }
         Ok(())
     }
@@ -91,6 +96,10 @@ impl Engine {
     }
 
     pub fn recognize(&mut self, rate: i32, pcm: &[f32]) -> Result<String> {
+        self.recognize_with_slang(rate, pcm, true)
+    }
+
+    pub fn recognize_with_slang(&mut self, rate: i32, pcm: &[f32], slang: bool) -> Result<String> {
         if !(8000..=192000).contains(&rate)
             || pcm.len() < rate as usize / 5
             || pcm.len() > rate as usize * 31
@@ -98,8 +107,12 @@ impl Engine {
         {
             return Err("Не слышно речи. Проверьте микрофон и повторите.".into());
         }
-        let asr = self.load_asr()?;
-        let stream = asr.create_stream();
+        let (boost, asr) = self.load_asr(slang)?;
+        let stream = if *boost {
+            asr.create_stream_with_hotwords(slang::hotwords())
+        } else {
+            asr.create_stream()
+        };
         stream.accept_waveform(rate, pcm);
         asr.decode(&stream);
         let text = stream
@@ -110,12 +123,26 @@ impl Engine {
             return Err("Не удалось распознать русскую речь".into());
         }
         validate(&text, 400)?;
-        Ok(text.trim().to_owned())
+        let text = text.trim();
+        if slang {
+            let corrected = slang::correct(text);
+            if corrected.chars().count() <= 400 {
+                return Ok(corrected);
+            }
+        }
+        Ok(text.to_owned())
     }
 
-    fn load_asr(&mut self) -> Result<&OfflineRecognizer> {
-        if self.recognizer.is_none() {
-            let dir = self.root.join("models").join(ASR);
+    fn load_asr(&mut self, slang: bool) -> Result<&(bool, OfflineRecognizer)> {
+        let dir = self.root.join("models").join(ASR);
+        let boost = slang && dir.join("bpe.vocab").is_file();
+        if self
+            .recognizer
+            .as_ref()
+            .is_none_or(|(mode, _)| *mode != boost)
+        {
+            // Drop the previous model before switching decoders to bound memory.
+            self.recognizer = None;
             let mut cfg = OfflineRecognizerConfig::default();
             let m = &mut cfg.model_config;
             m.num_threads = threads("ASR", 3, 4);
@@ -126,7 +153,14 @@ impl Engine {
             m.transducer.encoder = required(&dir, "encoder.int8.onnx")?;
             m.transducer.decoder = required(&dir, "decoder.int8.onnx")?;
             m.transducer.joiner = required(&dir, "joiner.int8.onnx")?;
-            self.recognizer = OfflineRecognizer::create(&cfg);
+            if boost {
+                m.modeling_unit = Some("bpe".into());
+                m.bpe_vocab = required(&dir, "bpe.vocab")?;
+                cfg.decoding_method = Some("modified_beam_search".into());
+                cfg.max_active_paths = 3;
+                cfg.hotwords_score = 1.6;
+            }
+            self.recognizer = OfflineRecognizer::create(&cfg).map(|asr| (boost, asr));
         }
         self.recognizer
             .as_ref()

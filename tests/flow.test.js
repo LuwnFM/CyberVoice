@@ -92,6 +92,7 @@ test('recording waits for release and always stops at preview',async()=>{
   endCapture('Привет!');
   await run;
   assert.deepEqual(calls.map(t=>t.kind),['record','translate','prepare']);
+  assert.equal(calls[0].slang,false);
   assert.equal(calls[1].slang,false);
   assert.equal(view.en,'Hi!');
 });
@@ -108,4 +109,21 @@ test('rejects duplicate, reserved and unsupported game bindings',()=>{
   assert.throws(()=>capture({code:'KeyV'},2,keys));
   assert.throws(()=>capture({code:'KeyT',ctrlKey:true},4,keys));
   assert.throws(()=>capture({code:'F4',altKey:true},0,keys));
+});
+test('dictation and translation share the same slang setting throughout a turn',async()=>{
+  let endCapture;
+  const {flow,calls}=fixture(t=>t.kind==='record'
+    ? new Promise(resolve=>{endCapture=resolve;})
+    : 'Hey, choom!');
+  const settings={...prefs,slang:true};
+  const run=flow.run('record',settings);
+  await Promise.resolve();
+  settings.slang=false;
+  flow.release();
+  endCapture('Привет, чумба!');
+  await run;
+  assert.deepEqual(calls.slice(0,2),[
+    {kind:'record',device:'Mic',slang:true},
+    {kind:'translate',text:'Привет, чумба!',slang:true}
+  ]);
 });

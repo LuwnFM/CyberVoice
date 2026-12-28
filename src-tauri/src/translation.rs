@@ -8,29 +8,11 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 fn prompt(text: &str, cyberpunk: bool) -> String {
-    let mut hints = Vec::new();
-    if cyberpunk {
-        let words = text
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric() && c != '-')
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let padded = format!(" {words} ");
-        for line in include_str!("glossary.tsv").lines() {
-            if let Some((forms, en)) = line.split_once('\t')
-                && let Some(form) = forms
-                    .split('|')
-                    .find(|s| padded.contains(&format!(" {s} ")))
-            {
-                hints.push(format!("{form} translates to {en}"));
-                if hints.len() == 10 {
-                    break;
-                }
-            }
-        }
-    }
+    let hints = if cyberpunk {
+        crate::slang::hints(text)
+    } else {
+        Vec::new()
+    };
     let prefix = if hints.is_empty() {
         String::new()
     } else {

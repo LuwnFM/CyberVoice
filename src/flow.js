@@ -33,7 +33,7 @@ export function createFlow(invoke, update) {
       let asr = null;
       if (kind==='record') {
         if (turn.released) throw Error('Удерживайте клавишу во время записи.');
-        ru = await task({kind:'record',device:input});
+        ru = await task({kind:'record',device:input,slang});
         if (!alive()) return false;
         if (!turn.released) throw Error('Запись завершилась досрочно.');
         asr = Math.round(performance.now()-turn.releaseTime);

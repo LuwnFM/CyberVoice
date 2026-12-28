@@ -46,6 +46,7 @@ impl App {
 enum Task {
     Record {
         device: String,
+        slang: bool,
     },
     Translate {
         text: String,
@@ -66,13 +67,13 @@ enum Task {
     },
 }
 #[tauri::command]
-async fn warmup(app: State<'_, App>) -> Result<()> {
+async fn warmup(app: State<'_, App>, slang: bool) -> Result<()> {
     let engine = app.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .lock()
             .map_err(|_| "Перезапустите приложение")?
-            .warmup()
+            .warmup_with_slang(slang)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -106,9 +107,9 @@ async fn process(
                 .map_err(|_| "Перезапустите приложение".to_owned())
         };
         match task {
-            Task::Record { device } => {
+            Task::Record { device, slang } => {
                 let mut guard = locked()?;
-                let ru = audio::capture(&device, &job, &mut guard)?;
+                let ru = audio::capture(&device, &job, &mut guard, slang)?;
                 Ok(ru.into())
             }
             Task::Translate { text, slang } => {
