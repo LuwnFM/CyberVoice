@@ -1,0 +1,62 @@
+name: Publish CyberVoice 0.1.3
+on:
+  push:
+    branches: [publish/0.1.3]
+    paths: [.github/workflows/publish-013.yml]
+permissions:
+  actions: read
+  contents: write
+concurrency: release-013
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: d534c3df74cece6626fa015ae2579a67aec8be26a015662b5ca24336c01ae96f
+    steps:
+      - name: Verify the exact successful build and both original ZIPs
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/52390069211" | jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .conclusion == "success"'
+          for spec in CPU:18087569682 CUDA:18092365450; do
+            file="CyberVoice-0.1.3-windows-x64-${spec%:*}.zip"
+            gh api "repos/$GH_REPO/actions/artifacts/${spec#*:}/zip" > "$file"
+            unzip -tq "$file"
+            unzip -Z1 "$file" | grep -Fx cybervoice.exe
+          done
+          unzip -Z1 *-CUDA.zip | grep -Fx cuda/accelerator.exe
+          cat > SHA256SUMS.txt <<'END'
+          31b7a79ebd1eb2d06b7723daea79f98dfc7bacf04c7d29f2b43eb2fa8bc61135  CyberVoice-0.1.3-windows-x64-CPU.zip
+          54a52815e850bb077d611f75771be5186dfb6970ce78a6e11739e4ba445dd583  CyberVoice-0.1.3-windows-x64-CUDA.zip
+          END
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish only after verifying the uploaded assets
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'END'
+          ## CyberVoice 0.1.3 для Windows 10 и 11 x64
+
+          Выберите один ZIP. **CPU** подходит для обычной установки. **CUDA** добавляет экспериментальное ускорение перевода Hy-MT3 на NVIDIA RTX 40. Режим выбирается в разделе «Ресурсы» и применяется после перезапуска. По умолчанию выбран CPU. Бюджет VRAM расчётный, кратковременные превышения возможны.
+
+          В обеих сборках доступны 7 потоковых голосов Phonon и 11 голосов Kokoro. Озвучка работает на процессоре. Программа заранее готовит речь и начинает воспроизведение после подтверждения. Для проверки голоса и темпа нажмите «Прослушать» с наушниками в качестве системного выхода Windows.
+
+          Распакуйте весь архив, запустите `setup.cmd`, затем `cybervoice.exe`. При обновлении с 0.1.2 перенесите папку `models` к новому EXE и запустите новый установщик. Сохранённый голос останется выбранным. Переключиться на Phonon можно в разделе «Звук и речь».
+
+          [Инструкция](https://github.com/LuwnFM/CyberVoice/blob/v0.1.3/README.md) · [Результаты тестов и ограничения](https://github.com/LuwnFM/CyberVoice/blob/v0.1.3/docs/GPU_IMPLEMENTATION_REPORT.md)
+          END
+          gh api "repos/$GH_REPO/releases" > releases.json
+          id=$(jq -r '.[] | select(.tag_name=="v0.1.3" and .draft and .target_commitish==env.SOURCE_SHA) | .id' releases.json)
+          if [[ -z "$id" ]]; then
+            id=$(gh api -X POST "repos/$GH_REPO/releases" -f tag_name=v0.1.3 -f target_commitish="$SOURCE_SHA" -f name='CyberVoice 0.1.3' -f body="$(cat notes.md)" -F draft=true --jq .id)
+          fi
+          for file in *.zip SHA256SUMS.txt; do
+            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            existing=$(gh api "repos/$GH_REPO/releases/$id/assets" | jq -r --arg name "$file" '.[]|select(.name==$name)|.digest')
+            if [[ -z "$existing" ]]; then
+              existing=$(curl --fail-with-body --silent --show-error -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: $(file -b --mime-type "$file")" --data-binary "@$file" "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$file" | jq -r .digest)
+            fi
+            test "$existing" = "sha256:$hash"
+          done
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=true --jq .html_url
