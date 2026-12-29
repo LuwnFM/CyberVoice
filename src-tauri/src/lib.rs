@@ -12,13 +12,7 @@ use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineTts, Offlin
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::AtomicBool, mpsc};
 
-pub type Result<T> = std::result::Result<T, String>;
-pub fn validate(s: &str, limit: usize) -> Result<()> {
-    if s.trim().is_empty() || s.contains('\0') || s.chars().count() > limit {
-        return Err(format!("Введите реплику длиной от 1 до {limit} символов"));
-    }
-    Ok(())
-}
+pub use cv_mt::{Result, validate};
 const ASR: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
 const TTS: &str = "kokoro-int8-en-v0_19";
 fn required(dir: &Path, file: &str) -> Result<Option<String>> {
@@ -32,14 +26,7 @@ fn required(dir: &Path, file: &str) -> Result<Option<String>> {
     Ok(Some(path.to_string_lossy().into()))
 }
 
-fn threads(stage: &str, fallback: i32, max: i32) -> i32 {
-    std::env::var(format!("CYBERVOICE_{stage}_THREADS"))
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|n| (1..=max).contains(n))
-        .unwrap_or(fallback)
-}
-
+use cv_mt::threads;
 pub struct Engine {
     root: PathBuf,
     mt: pipeline::Translations,
@@ -272,7 +259,7 @@ mod tests {
         assert!(engine.synthesize("ab\0cd", 0, 1.0).is_err());
         assert!(engine.synthesize("Привет", 0, 1.0).is_err());
         assert!(
-            engine.mt.translator.is_none()
+            engine.mt.worker.is_none()
                 && engine.voice.model.is_none()
                 && engine.recognizer.is_none()
         );

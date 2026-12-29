@@ -28,16 +28,20 @@ jobs:
           persist-credentials: false
       - name: Verify the triggering commit
         run: if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Branch advanced, use latest CI run." }
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      - name: Reuse verified CUDA package
+        id: binary
+        uses: actions/cache@v4
         with:
-          name: CyberVoice-windows-x64-CPU
-          path: portable
+          path: portable/cuda
+          key: mt-v1-windows-x64-cuda129-sm89-${{ hashFiles('engine/Cargo.toml', 'engine/Cargo.lock', 'engine/src/**', 'scripts/cuda_windows.py', '.github/workflows/gpu-check.yml') }}
       - name: Cache NVIDIA component archives
+        if: steps.binary.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/cuda-downloads
           key: cuda-redist-win64-${{ hashFiles('scripts/cuda_windows.py') }}
       - name: Verify and unpack CUDA 12.9 components
+        if: steps.binary.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $cuda = Join-Path $env:RUNNER_TEMP 'cuda-12.9'
@@ -47,23 +51,8 @@ jobs:
           "CUDAToolkit_ROOT=$cuda" >> $env:GITHUB_ENV
           "CUDACXX=$cuda\bin\nvcc.exe" >> $env:GITHUB_ENV
           "$cuda\bin" >> $env:GITHUB_PATH
-      - name: Cache cargo registry and build output
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~\.cargo\registry
-            ~\.cargo\git
-            src-tauri\target
-          key: cargo-${{ runner.os }}-x64-cuda-ninja-12.9-${{ hashFiles('src-tauri/Cargo.lock') }}
-      - name: Check native dependencies
-        shell: pwsh
-        run: |
-          $name='sherpa-onnx-v1.13.8-win-x64-static-MT-Release-lib.tar.bz2'
-          $archive=Join-Path $env:RUNNER_TEMP $name
-          Invoke-WebRequest "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/$name" -OutFile $archive
-          if ((Get-FileHash $archive).Hash -ne '56ffcf3c454c1f14f7bc9887286cc8143e7e542dc632804e1c447d5f8d534eaf') { throw 'Incorrect sherpa-onnx archive' }
-          "SHERPA_ONNX_ARCHIVE_DIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - name: Build isolated CUDA translator for RTX 40 series
+        if: steps.binary.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -86,25 +75,26 @@ jobs:
           '@ | Set-Content -Encoding ascii $probe
           nvcc -arch=sm_89 -std=c++17 --cudart shared $probe -lcublas -o "$env:RUNNER_TEMP\cuda-probe.exe"
           if ($LASTEXITCODE -ne 0) { throw 'CUDA compilation or cuBLAS link failed' }
-          cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features cuda --example accelerator
-      - name: Stage and smoke test GPU package without models or NVIDIA hardware
+          cargo build --locked --release --manifest-path engine/Cargo.toml --features cuda
+      - name: Stage CUDA runtime and translator
+        if: steps.binary.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $bin = New-Item -ItemType Directory -Path portable/cuda
-          Copy-Item src-tauri/target/release/examples/accelerator.exe $bin
+          Copy-Item engine/target/release/cv-mt.exe portable/cuda/accelerator.exe
           foreach ($dll in 'cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll') {
             Copy-Item "$env:CUDA_PATH\bin\$dll" $bin
           }
           Copy-Item "$env:CUDA_PATH\licenses" $bin -Recurse
+      - name: Smoke test CUDA with only packaged DLLs
+        run: |
           Push-Location portable
-          .\bench.exe --check
-          if ($LASTEXITCODE -ne 0) { throw 'Missing CPU fallback' }
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           $response = & .\cuda\accelerator.exe --check
           if ($LASTEXITCODE -ne 0 -or $response -ne 'OK') { throw 'CUDA runtime load failed' }
           Pop-Location
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: CyberVoice-windows-x64-CUDA
+          name: CyberVoice-windows-x64-CUDA-addon
           if-no-files-found: error
           path: portable/

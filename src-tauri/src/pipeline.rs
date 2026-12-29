@@ -1,4 +1,4 @@
-use crate::translation::{Translator, replay};
+use crate::translation::{prompt, replay};
 use crate::{Result, validate};
 use sherpa_onnx::{GenerationConfig, OfflineTts};
 use std::collections::VecDeque;
@@ -16,7 +16,6 @@ pub(crate) const TTS_REV: u32 = 1;
 
 #[derive(Default)]
 pub(crate) struct Translations {
-    pub translator: Option<Translator>,
     pub worker: Option<crate::gpu::Worker>,
     cache: VecDeque<(String, bool, String)>,
 }
@@ -25,7 +24,7 @@ impl crate::Engine {
     // Configure only a fresh engine. Switching the backend requires a restart.
     pub fn configure_gpu(&mut self, settings: crate::gpu::Settings) -> Result<()> {
         settings.validate()?;
-        if self.mt.translator.is_some() || self.mt.worker.is_some() {
+        if self.mt.worker.is_some() {
             return Err("Перезапустите CyberVoice".into());
         }
         if settings.mode != crate::gpu::Mode::Cpu {
@@ -50,7 +49,7 @@ impl Translations {
         ru: &str,
         slang: bool,
         cancel: Arc<AtomicBool>,
-        emit: impl FnMut(&str) -> Result<()>,
+        mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<String> {
         validate(ru, 400)?;
         if cancel.load(SeqCst) {
@@ -61,38 +60,38 @@ impl Translations {
             replay(en, emit)?;
             return Ok(en.clone());
         }
-        // The helper never sends audio. We can safely retry the same text on
-        // CPU once, provided we have not forwarded any of its output yet.
-        if let Some(worker) = self.worker.as_mut() {
-            let result = worker.translate(ru, slang, &cancel);
-            if cancel.load(SeqCst) {
-                return Err("Отменено".into());
+        let request = prompt(ru, slang);
+        loop {
+            if self.worker.is_none() {
+                self.worker = Some(crate::gpu::Worker::start(root, Default::default())?);
             }
-            match result {
+            let worker = self.worker.as_mut().unwrap();
+            let gpu = worker.gpu;
+            match worker.translate(&request, &cancel, &mut emit) {
                 Ok(en) => {
-                    replay(&en, emit)?;
+                    if cancel.load(SeqCst) {
+                        return Err("Отменено".into());
+                    }
+                    if gpu {
+                        replay(&en, emit)?;
+                    }
                     self.cache.push_front((ru.into(), slang, en.clone()));
                     self.cache.truncate(64);
                     return Ok(en);
                 }
                 Err(reason) => {
+                    // A cancelled or failed response must not enter the next turn.
                     self.worker = None;
-                    crate::gpu::fallback(reason);
+                    if gpu {
+                        crate::gpu::fallback(reason.clone());
+                    }
+                    if !gpu || cancel.load(SeqCst) {
+                        return Err(reason);
+                    }
+                    // GPU never emitted a partial sentence. Retry once on CPU.
                 }
             }
         }
-        if self.translator.is_none() {
-            self.translator = Some(Translator::start(root)?);
-        }
-        let translator = self.translator.as_ref().unwrap();
-        let result = translator.translate(ru, slang, cancel, emit);
-        if let Ok(en) = &result {
-            self.cache.push_front((ru.into(), slang, en.clone()));
-            self.cache.truncate(64);
-        } else if matches!(&result,Err(e) if e==crate::translation::OFFLINE) {
-            self.translator = None;
-        }
-        result
     }
 }
 

@@ -4,12 +4,14 @@
 
 ## Первый запуск
 
-1. На странице [Windows preview](https://github.com/LuwnFM/CyberVoice/actions/workflows/windows.yml) откройте успешную сборку ветки `main`. Внизу, в разделе **Artifacts**, скачайте **CyberVoice-windows-x64-CPU**. Вариант **CyberVoice-windows-x64-CUDA** добавляет экспериментальное ускорение перевода для RTX 40. Оба архива поддерживают потоковую озвучку Phonon. Для скачивания войдите в GitHub. Распакуйте весь ZIP в отдельную папку, например `C:\CyberVoice`. В ней рядом должны лежать `cybervoice.exe` и `setup.cmd`. Архив **Code → Download ZIP** с папкой `CyberVoice-main` содержит исходники. В нём нет готовой программы.
+1. Для обычной установки скачайте один из двух полных архивов [релиза 0.1.3](https://github.com/LuwnFM/CyberVoice/releases/tag/v0.1.3). CPU работает без NVIDIA, CUDA добавляет экспериментальное ускорение перевода для RTX 40. Распакуйте ZIP в отдельную папку, например `C:\CyberVoice`. В ней рядом должны лежать `cybervoice.exe` и `setup.cmd`.
+
+   Для проверки [экспериментальной ветки Odin](docs/ODIN_PORT.md) скачайте из одного запуска [Windows preview](https://github.com/LuwnFM/CyberVoice/actions/workflows/windows.yml?query=branch%3Afeat%2Fodin) архив **CyberVoice-windows-x64-CPU** с `cv-mt.exe`. Для CUDA дополнительно распакуйте **CyberVoice-windows-x64-CUDA-addon** в ту же папку. Папка `cuda` из версии 0.1.3 несовместима с новым протоколом.
 2. Запустите `setup.cmd` двойным щелчком. Если нужна только клавиатура и озвучка, откройте терминал в этой папке и выполните `.\setup.cmd -TextOnly`. Позже обычный запуск добавит распознавание. Дождитесь сообщения **CyberVoice models ready**. Можно использовать папку с пробелами и кириллицей. Нужны права на запись в неё, доступ к GitHub и Hugging Face и около 4 ГБ свободного места.
 3. Откройте `cybervoice.exe` и дождитесь сообщения «Модели готовы». Прогрев не использует микрофон и не воспроизводит звук. В разделе «Звук и речь» сначала выберите наушники для проверки.
 4. В игре нажмите F6. Вне игры выберите «Открыть оверлей» в настройках. Затем введите «Привет, чумба! Где тут ближайший рипер?» и нажмите Enter. Проверьте текст перевода, при желании исправьте его и нажмите «Озвучить» или F10, когда игра активна.
 
-После установки доступ в интернет не нужен. llama.cpp встроен в CyberVoice. Переводчик загружает модель один раз за сеанс и повторно использует контекст. Отдельный сервер и локальный порт не требуются. Микрофон, перевод и голос прогреваются параллельно.
+После установки доступ в интернет не нужен. В этой ветке llama.cpp запускается в локальном дочернем процессе. Переводчик загружает модель один раз за сеанс и повторно использует контекст. Отдельный сервер и локальный порт не требуются. Микрофон, перевод и голос прогреваются параллельно.
 
 ### Обновление и неполадки установки
 
@@ -100,11 +102,13 @@
 
 В [glossary.tsv](src-tauri/src/glossary.tsv) первая колонка содержит русские варианты через `|`, вторая — английскую подсказку. Колонки разделены табуляцией. В записи `+фиксер{,а,у,ом,е}` пустое окончание даёт «фиксер». Знак `+` добавляет формы первого варианта в подсказки распознавания. Для множественного числа с другим переводом нужна отдельная строка. Неоднозначные слова лучше включать в устойчивые сочетания.
 
-В [asr.tsv](src-tauri/src/asr.tsv) первая колонка задаёт правильную форму с окончаниями, вторая — ошибочные основы через `|`. Правильные формы должны быть в основном словаре. Ввод с клавиатуры тоже понимает эти варианты, но текст не переписывает. После изменения словарей пересоберите приложение. Проверка всех форм и подсчёт записей доступны через `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib slang -- --nocapture`.
+В [asr.tsv](src-tauri/src/asr.tsv) первая колонка задаёт правильную форму с окончаниями, вторая — ошибочные основы через `|`. Правильные формы должны быть в основном словаре. Ввод с клавиатуры тоже понимает эти варианты, но текст не переписывает. После изменения словарей пересоберите приложение. Проверка всех форм и подсчёт записей доступны через `cargo build --release --locked --manifest-path engine/Cargo.toml
+odin test odin/tests
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --bins slang -- --nocapture`.
 
 ## Разработка
 
-Нужны Node.js 24, Rust stable MSVC x64, Visual Studio Build Tools с C++, Windows SDK, CMake и LLVM с libclang. В корне проекта выполните в командной строке Windows
+Нужны Node.js 24, Rust stable MSVC x64, Visual Studio Build Tools с C++, Windows SDK, CMake, LLVM с libclang и Odin dev-2026-12a в PATH. В корне проекта выполните в командной строке Windows
 
 ```bat
 set LLAMA_STATIC_CRT=1
@@ -114,12 +118,14 @@ set CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static
 npm ci
 npm test
 npm run build
-cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+cargo build --release --locked --manifest-path engine/Cargo.toml
+odin test odin/tests
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --bins
 setup.cmd -Dev
 npm run tauri dev
 ```
 
-Параметр `-Dev` при отсутствии готового приложения собирает локальный исполняемый файл для распаковки моделей. Его можно сочетать с `-TextOnly`. Для переносимой сборки используйте `npm run tauri build -- --no-bundle`. Скопируйте `src-tauri/target/release/cybervoice.exe` к папке `models`. В dev-режиме она ищется в корне исходников. При ручной сборке используйте статическую CRT, как в [Windows workflow](.github/workflows/windows.yml).
+Параметр `-Dev` при отсутствии готового приложения собирает локальный исполняемый файл для распаковки моделей. Его можно сочетать с `-TextOnly`. Для переносимой сборки используйте `npm run tauri build -- --no-bundle`. Скопируйте `src-tauri/target/release/cybervoice.exe` и `engine/target/release/cv-mt.exe` к папке `models`. В dev-режиме она ищется в корне исходников. При ручной сборке используйте статическую CRT, как в [Windows workflow](.github/workflows/windows.yml).
 
 ### Проба моделей
 

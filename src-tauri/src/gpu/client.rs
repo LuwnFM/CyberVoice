@@ -1,7 +1,6 @@
-//! CPU builds have no CUDA imports. Only a private child process loads CUDA.
-//! One complete translation crosses the pipe before anything reaches the TTS.
+//! Single-owner translation workers. No CUDA imports in the desktop.
 use crate::Result;
-use serde::{Deserialize, Serialize};
+use cv_mt::{Message, Mode, PROTOCOL, Settings, Status};
 use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -14,47 +13,6 @@ use std::{
     time::Duration,
 };
 
-#[derive(Default, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    #[default]
-    Cpu,
-    Auto,
-    Gpu,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Settings {
-    pub mode: Mode,
-    pub budget: u64,
-}
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            mode: Mode::Cpu,
-            budget: super::PREFERRED_LIMIT_MIB,
-        }
-    }
-}
-impl Settings {
-    pub fn validate(self) -> Result<Self> {
-        if !(256..=super::HARD_LIMIT_MIB).contains(&self.budget) || !self.budget.is_multiple_of(64)
-        {
-            return Err("Бюджет VRAM должен быть от 256 до 1024 МиБ с шагом 64.".into());
-        }
-        Ok(self)
-    }
-}
-
-#[derive(Default, Clone, Serialize, Deserialize, Debug)]
-pub struct Status {
-    pub device: String,
-    pub layers: u32,
-    pub estimate: u64,
-    pub used: Option<u64>,
-    pub peak: Option<u64>,
-    pub reason: String,
-}
 static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(Default::default);
 pub fn status() -> Status {
     STATUS.lock().unwrap().clone()
@@ -88,14 +46,26 @@ pub fn available() -> bool {
     })
 }
 
-#[derive(Serialize, Deserialize)]
-pub(super) enum Message {
-    Ready(Status),
-    Memory(u64),
-    Text(String),
-    Failure(String),
+fn cpu_path() -> Result<PathBuf> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let name = format!("cv-mt{}", std::env::consts::EXE_SUFFIX);
+    let sibling = exe.with_file_name(&name);
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    // Developer builds and Cargo examples run inside target/. Never look in
+    // the current working directory for a code dependency.
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../engine/target/release")
+        .join(name);
+    if exe.starts_with(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")) && dev.is_file() {
+        return Ok(dev);
+    }
+    Err("Нет cv-mt. Распакуйте весь архив CyberVoice.".into())
 }
+
 pub(crate) struct Worker {
+    pub gpu: bool,
     child: Child,
     rx: mpsc::Receiver<Message>,
 }
@@ -108,20 +78,21 @@ impl Drop for Worker {
 impl Worker {
     pub fn start(root: &Path, settings: Settings) -> Result<Self> {
         settings.validate()?;
-        if settings.mode == Mode::Cpu {
-            return Err("Выбран CPU".into());
-        }
-        if settings.budget <= super::FIXED_OVERHEAD_MIB {
-            return Err("Недостаточный бюджет VRAM для CUDA".into());
-        }
-        if !available() {
-            return Err("Нужен полный архив CyberVoice-windows-x64-CUDA.".into());
-        }
-        let mut cmd = Command::new(
+        let gpu = settings.mode != Mode::Cpu;
+        let program = if gpu {
+            if settings.budget <= cv_mt::FIXED_OVERHEAD_MIB {
+                return Err("Недостаточный бюджет VRAM для CUDA".into());
+            }
+            if !available() {
+                return Err("Установите пакет CUDA для этой версии CyberVoice.".into());
+            }
             folder()
                 .ok_or("Не найдена папка CUDA")?
-                .join("accelerator.exe"),
-        );
+                .join("accelerator.exe")
+        } else {
+            cpu_path()?
+        };
+        let mut cmd = Command::new(program);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -134,12 +105,12 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("CUDA не запустилась ({e})"))?;
-        let output = child.stdout.take().ok_or("Недоступен канал CUDA")?;
+            .map_err(|e| format!("Переводчик не запустился ({e})"))?;
+        let output = child.stdout.take().ok_or("Недоступен канал перевода")?;
         let (tx, rx) = mpsc::sync_channel(2);
-        let mut worker = Self { child, rx };
+        let worker = Self { gpu, child, rx };
         std::thread::Builder::new()
-            .name("cuda-status".into())
+            .name("mt-status".into())
             .spawn(move || {
                 for line in BufReader::new(output)
                     .lines()
@@ -148,13 +119,13 @@ impl Worker {
                     let Ok(msg) = serde_json::from_str::<Message>(&line) else {
                         break;
                     };
-                    if let Message::Memory(mib) = msg {
+                    if gpu && let Message::Memory(mib) = msg {
                         let mut s = STATUS.lock().unwrap();
                         s.used = Some(mib);
                         s.peak = Some(mib.max(s.peak.unwrap_or(0)));
                         continue;
                     }
-                    if let Message::Failure(ref reason) = msg {
+                    if gpu && let Message::Failure(ref reason) = msg {
                         fallback(reason.clone())
                     }
                     if tx.send(msg).is_err() {
@@ -162,16 +133,18 @@ impl Worker {
                     }
                 }
                 let mut s = STATUS.lock().unwrap();
-                if s.layers != 0 {
+                if gpu && s.layers != 0 {
                     s.layers = 0;
                     s.used = None;
                     s.reason = "Процесс CUDA завершился".into();
                 }
             })
             .map_err(|e| e.to_string())?;
-        match worker.receive()? {
-            Message::Ready(s)
-                if s.layers > 0
+        match worker.receive(&AtomicBool::new(false))? {
+            Message::Ready(PROTOCOL, s) if !gpu && s.layers == 0 => Ok(worker),
+            Message::Ready(PROTOCOL, s)
+                if gpu
+                    && s.layers > 0
                     && s.estimate <= settings.budget
                     && s.used.is_some_and(|n| n > 0 && n <= settings.budget) =>
             {
@@ -181,30 +154,62 @@ impl Worker {
                 state.peak = peak;
                 Ok(worker)
             }
-            _ => Err("Не удалось подтвердить загрузку CUDA".into()),
+            _ => Err("Несовместимая версия переводчика".into()),
         }
     }
-    fn receive(&mut self) -> Result<Message> {
-        match self.rx.recv_timeout(Duration::from_secs(60)) {
-            Ok(Message::Failure(reason)) => Err(reason),
-            Ok(m) => Ok(m),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err("CUDA не отвечает".into()),
-            Err(_) => Err("CUDA недоступна. Проверьте драйвер NVIDIA и комплект DLL.".into()),
-        }
-    }
-    pub fn translate(&mut self, ru: &str, slang: bool, cancel: &AtomicBool) -> Result<String> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Отменено".into());
-        }
-        let input = self.child.stdin.as_mut().ok_or("Канал CUDA закрыт")?;
-        let line = serde_json::to_string(&(ru, slang)).map_err(|e| e.to_string())?;
-        writeln!(input, "{line}").map_err(|_| "Процесс CUDA завершился")?;
-        match self.receive()? {
-            Message::Text(s) => {
-                crate::validate(&s, 900)?;
-                Ok(s)
+    fn receive(&self, cancel: &AtomicBool) -> Result<Message> {
+        let start = std::time::Instant::now();
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Отменено".into());
             }
-            _ => Err("Некорректный ответ CUDA".into()),
+            match self.rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(Message::Failure(reason)) => return Err(reason),
+                Ok(m) => return Ok(m),
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if start.elapsed() < Duration::from_secs(60) =>
+                {
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err("Переводчик не отвечает".into()),
+                Err(_) => return Err("Процесс перевода завершился".into()),
+            }
+        }
+    }
+
+    pub fn translate(
+        &mut self,
+        prompt: &str,
+        cancel: &AtomicBool,
+        mut emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<String> {
+        let input = self.child.stdin.as_mut().ok_or("Канал перевода закрыт")?;
+        let line = serde_json::to_string(prompt).map_err(|e| e.to_string())?;
+        writeln!(input, "{line}").map_err(|_| "Процесс перевода завершился")?;
+        let mut text = String::new();
+        let mut sent = 0;
+        loop {
+            match self.receive(cancel)? {
+                Message::Delta(part) if !self.gpu => {
+                    text.push_str(&part);
+                    if text.contains('\0') || text.chars().count() > 900 {
+                        return Err("Слишком длинный перевод".into());
+                    }
+                    sent += crate::translation::sentences(&text[sent..], &mut emit)?;
+                }
+                Message::Text(answer) => {
+                    crate::validate(&answer, 900)?;
+                    // Only the caller publishes a complete GPU result.
+                    if !self.gpu {
+                        if answer != text.trim() {
+                            return Err("Неполный ответ переводчика".into());
+                        }
+                        crate::translation::flush(&text[sent..], &mut emit)?;
+                    }
+                    return Ok(answer);
+                }
+                _ => return Err("Некорректный ответ переводчика".into()),
+            }
         }
     }
 }

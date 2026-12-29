@@ -1,24 +1,7 @@
-use super::{MIB, Mode, Settings, Status, client::Message};
-use crate::{
-    Result,
-    translation::{self, Translator},
-};
-use std::{
-    io::{self, BufRead, Write},
-    time::Duration,
-};
+use crate::{send, translation};
+use cv_mt::{MIB, Message, Mode, Result, Settings, Status};
+use std::time::Duration;
 use windows::{Win32::Graphics::Dxgi::*, core::Interface};
-
-fn send(msg: Message) {
-    let mut out = io::stdout().lock();
-    if serde_json::to_writer(&mut out, &msg).is_err()
-        || writeln!(out).is_err()
-        || out.flush().is_err()
-    {
-        std::process::exit(1)
-    }
-}
-
 // One NVIDIA adapter only. Never attribute a different adapter's usage to CUDA.
 fn adapter() -> Result<IDXGIAdapter3> {
     unsafe {
@@ -50,30 +33,21 @@ fn memory(adapter: &IDXGIAdapter3, limit: u64) -> Result<u64> {
     Ok(used)
 }
 
-pub fn run() {
-    if let Err(e) = serve() {
-        send(Message::Failure(e));
-        std::process::exit(1)
-    }
-}
-fn serve() -> Result<()> {
-    let settings = serde_json::from_str::<Settings>(&std::env::args().nth(1).ok_or("Нет профиля")?)
-        .map_err(|e| e.to_string())?
-        .validate()?;
+pub fn serve(settings: Settings) -> Result<()> {
     if settings.mode == Mode::Cpu {
         return Err("Выбран CPU".into());
     }
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let file = root.join("models/translation.gguf");
-    let shape = super::read_shape(&file).ok_or("Неизвестный формат GGUF")?;
+    let shape = cv_mt::read_shape(&file).ok_or("Неизвестный формат GGUF")?;
     let bytes = file.metadata().map_err(|e| e.to_string())?.len();
     let auto = settings.mode == Mode::Auto;
     let budget = if auto {
-        settings.budget.min(super::PREFERRED_LIMIT_MIB)
+        settings.budget.min(cv_mt::PREFERRED_LIMIT_MIB)
     } else {
         settings.budget
     };
-    let plan = super::plan(bytes, shape, budget);
+    let plan = cv_mt::plan(bytes, shape, budget);
     if plan.layers == 0 {
         return Err("Бюджета недостаточно для переноса слоёв".into());
     }
@@ -112,29 +86,35 @@ fn serve() -> Result<()> {
         return Err("Недостаточно свободной VRAM с учётом резерва для игры".into());
     }
     let initial = memory(&adapter, budget)?;
-    if initial.saturating_add(plan.estimated_mib - super::FIXED_OVERHEAD_MIB + 128) > budget {
+    if initial.saturating_add(plan.estimated_mib - cv_mt::FIXED_OVERHEAD_MIB + 128) > budget {
         return Err("CUDA-контекст оставил слишком мало памяти".into());
     }
-    let mt = Translator::load(&root, Some((device.index, plan.layers)))?;
-    let used = memory(&adapter, budget)?;
-    if used <= initial {
-        return Err("DXGI не подтвердил размещение модели в VRAM".into());
-    }
-    send(Message::Ready(Status {
-        device: device.description,
-        layers: plan.layers,
-        estimate: plan.estimated_mib,
-        used: Some(used),
-        peak: Some(used),
-        reason: String::new(),
-    }));
-    for line in io::stdin().lock().lines() {
-        let (ru, slang): (String, bool) =
-            serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        crate::validate(&ru, 400)?;
-        let text = mt.translate(&ru, slang, Default::default(), |_| Ok(()))?;
-        send(Message::Memory(memory(&adapter, budget)?));
-        send(Message::Text(text));
-    }
-    Ok(())
+
+    translation::serve(
+        &root,
+        Some((device.index, plan.layers)),
+        || {
+            let used = memory(&adapter, budget)?;
+            if used <= initial {
+                return Err("DXGI не подтвердил размещение модели в VRAM".into());
+            }
+            send(Message::Ready(
+                cv_mt::PROTOCOL,
+                Status {
+                    device: device.description,
+                    layers: plan.layers,
+                    estimate: plan.estimated_mib,
+                    used: Some(used),
+                    peak: Some(used),
+                    reason: String::new(),
+                },
+            ));
+
+            Ok(())
+        },
+        || {
+            send(Message::Memory(memory(&adapter, budget)?));
+            Ok(())
+        },
+    )
 }

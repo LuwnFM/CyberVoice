@@ -1,7 +1,7 @@
 name: Windows preview
 on:
   push:
-    branches: [test, main]
+    branches: [test, main, feat/odin]
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,7 +38,16 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             src-tauri\target
-          key: cargo-${{ runner.os }}-x64-cpu-${{ hashFiles('src-tauri/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-desktop-odin-12a-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - name: Install verified Odin and test input transitions
+        run: |
+          $archive = "$env:RUNNER_TEMP\odin.zip"
+          Invoke-WebRequest 'https://github.com/odin-lang/Odin/releases/download/dev-2026-12a/odin-windows-amd64-dev-2026-12a-christmas.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne 'd5553b2200d810cdaf8b0a5bb9926a9b69d5626e7d857640327395a8045400d3') { throw 'Incorrect Odin archive' }
+          Expand-Archive $archive "$env:RUNNER_TEMP\odin"
+          $odin = Get-ChildItem "$env:RUNNER_TEMP\odin" -Recurse -Filter odin.exe | Select-Object -First 1
+          $odin.DirectoryName >> $env:GITHUB_PATH
+          & $odin.FullName test odin/tests -out:input-tests.exe
       - run: npm ci
       - run: npm test
       - run: npm run build
@@ -74,7 +83,8 @@ jobs:
           if ((Get-Item cybervoice.exe).Length -lt 1MB) { throw 'cybervoice.exe is unexpectedly small' }
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: CyberVoice-windows-x64-CPU
+          name: desktop
+          retention-days: 1
           if-no-files-found: error
           path: |
             cybervoice.exe
@@ -82,6 +92,67 @@ jobs:
             setup.cmd
             bench.exe
             benchmark.cmd
+  cpu-engine:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      LLAMA_STATIC_CRT: '1'
+      CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
+      _CL_: /MT
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify the triggering commit
+        run: if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Branch advanced, use latest CI run." }
+      - name: Reuse translator binary
+        id: binary
+        uses: actions/cache@v4
+        with:
+          path: engine/target/release/cv-mt.exe
+          key: mt-v1-windows-x64-cpu-${{ hashFiles('engine/Cargo.toml', 'engine/Cargo.lock', 'engine/src/**') }}
+      - run: cargo fmt --manifest-path engine/Cargo.toml --check
+      - run: cargo test --locked --manifest-path engine/Cargo.toml --release --no-default-features --lib
+      - if: steps.binary.outputs.cache-hit != 'true'
+        run: |
+          cargo clippy --locked --manifest-path engine/Cargo.toml --release --all-targets -- -D warnings
+          if ($LASTEXITCODE) { throw 'Clippy failed' }
+          cargo build --locked --manifest-path engine/Cargo.toml --release
+      - run: |
+          $response = & .\engine\target\release\cv-mt.exe --check
+          if ($LASTEXITCODE -ne 0 -or $response -ne 'OK') { throw 'CPU engine load failed' }
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mt-cpu
+          path: engine/target/release/cv-mt.exe
+          if-no-files-found: error
+          retention-days: 1
+  package:
+    needs: [preview, cpu-engine]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: desktop
+          path: portable
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: mt-cpu
+          path: portable
+      - working-directory: portable
+        run: |
+          .\cv-mt.exe --check
+          if ($LASTEXITCODE) { throw 'Missing CPU engine' }
+          .\benchmark.cmd --check
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: CyberVoice-windows-x64-CPU
+          path: portable/
+          if-no-files-found: error
   cuda:
-    needs: preview
     uses: ./.github/workflows/gpu-check.yml
