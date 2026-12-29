@@ -1,3 +1,4 @@
+mod pcm;
 mod unpack;
 pub use unpack::unpack_model;
 pub mod gpu;
@@ -8,13 +9,12 @@ pub use prepared::Prepared;
 mod slang;
 mod translation;
 pub use pipeline::{Chunk, Metrics};
-use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineTts, OfflineTtsConfig};
+use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::AtomicBool, mpsc};
 
 pub use cv_mt::{Result, validate};
 const ASR: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
-const TTS: &str = "kokoro-int8-en-v0_19";
 fn required(dir: &Path, file: &str) -> Result<Option<String>> {
     let path = dir.join(file);
     if !path.exists() {
@@ -45,7 +45,7 @@ impl Engine {
     }
 
     pub fn set_speech_threads(&mut self, n: i32) -> Result<()> {
-        if !(1..=4).contains(&n) || self.voice.model.is_some() || self.voice.phonon.is_some() {
+        if !(1..=4).contains(&n) || self.voice.phonon.is_some() {
             return Err("Выберите от 1 до 4 потоков и перезапустите приложение".into());
         }
         self.voice.threads = Some(n);
@@ -58,7 +58,7 @@ impl Engine {
 
     pub fn warmup_with_slang(&mut self, slang: bool) -> Result<()> {
         self.translate("Добрый вечер.", false)?;
-        self.synthesize("Ready.", 0, 1.0)?;
+        self.synthesize("Ready.", phonon::FIRST, 1.0)?;
         self.warm_recognition(slang)
     }
 
@@ -129,11 +129,7 @@ impl Engine {
     }
 
     pub fn recognize_with_slang(&mut self, rate: i32, pcm: &[f32], slang: bool) -> Result<String> {
-        if !(8000..=192000).contains(&rate)
-            || pcm.len() < rate as usize / 5
-            || pcm.len() > rate as usize * 31
-            || pcm.iter().all(|v| v.abs() < 0.001)
-        {
+        if !pcm::valid(pcm, 0, rate as u32, true) {
             return Err("Не слышно речи. Проверьте микрофон и повторите.".into());
         }
         let (boost, asr) = self.load_asr(slang)?;
@@ -216,32 +212,6 @@ impl Engine {
     }
 }
 
-impl pipeline::Voice {
-    fn load(&mut self, root: &Path, voice: i32) -> Result<&OfflineTts> {
-        if self.model.is_none() {
-            let dir = root.join("models").join(TTS);
-            let mut cfg = OfflineTtsConfig {
-                max_num_sentences: 1,
-                silence_scale: 0.2,
-                ..Default::default()
-            };
-            cfg.model.num_threads = self.threads.unwrap_or_else(|| threads("TTS", 4, 4));
-            cfg.model.provider = Some("cpu".into());
-            let k = &mut cfg.model.kokoro;
-            k.model = required(&dir, "model.int8.onnx")?;
-            k.tokens = required(&dir, "tokens.txt")?;
-            k.voices = required(&dir, "voices.bin")?;
-            k.data_dir = required(&dir, "espeak-ng-data")?;
-            self.model = OfflineTts::create(&cfg);
-        }
-        let tts = self.model.as_ref().ok_or("Не удалось открыть Kokoro")?;
-        if !(0..tts.num_speakers()).contains(&voice) {
-            return Err("Нет выбранного голоса".into());
-        }
-        Ok(tts)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,11 +226,11 @@ mod tests {
                 .unwrap_err(),
             "Отменено"
         );
-        assert!(engine.synthesize("ab\0cd", 0, 1.0).is_err());
-        assert!(engine.synthesize("Привет", 0, 1.0).is_err());
+        assert!(engine.synthesize("ab\0cd", phonon::FIRST, 1.0).is_err());
+        assert!(engine.synthesize("Привет", phonon::FIRST, 1.0).is_err());
         assert!(
             engine.mt.worker.is_none()
-                && engine.voice.model.is_none()
+                && engine.voice.phonon.is_none()
                 && engine.recognizer.is_none()
         );
     }

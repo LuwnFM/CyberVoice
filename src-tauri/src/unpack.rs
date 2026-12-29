@@ -26,10 +26,10 @@ fn extract(source: impl Read, dir: &Path, name: &str) -> io::Result<()> {
     Ok(())
 }
 
-// setup.cmd checks the SHA-256 first. Accept only the two known bundles in a
+// setup.cmd checks the SHA-256 first. Accept only the Parakeet archive in a
 // new staging directory. Never overwrite an installed model.
 pub fn unpack_model(stage: &Path, name: &str) -> io::Result<()> {
-    if !matches!(name, crate::ASR | crate::TTS)
+    if name != crate::ASR
         || stage.components().count() != 1
         || !stage.to_string_lossy().starts_with(".setup-")
         || stage.symlink_metadata()?.file_type().is_symlink()

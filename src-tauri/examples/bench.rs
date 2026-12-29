@@ -44,10 +44,11 @@ fn main() -> Result<()> {
         .unwrap_or(1)
         .clamp(1, 50);
     let mode = match args.get(1).map(String::as_str) {
-        Some("gpu") => gpu::Mode::Gpu,
+        Some("gaming") => gpu::Mode::Gaming,
+        Some("gpu" | "hybrid") => gpu::Mode::Hybrid,
         Some("auto") => gpu::Mode::Auto,
         Some("cpu") | None => gpu::Mode::Cpu,
-        _ => return Err("Use cpu, auto or gpu".into()),
+        _ => return Err("Use cpu, auto, hybrid or gaming".into()),
     };
     let budget = args
         .get(2)
@@ -55,12 +56,11 @@ fn main() -> Result<()> {
         .transpose()
         .map_err(|_| "Invalid budget")?
         .unwrap_or(768);
-    let voice = match args.get(3).map(String::as_str) {
-        Some("phonon") => cybervoice::phonon::FIRST,
-        Some("kokoro") | None => 0,
-        _ => return Err("Use phonon or kokoro".into()),
-    };
-    let tts = if voice == 0 { "kokoro" } else { "phonon" };
+    if args.get(3).is_some_and(|s| s != "phonon") {
+        return Err("Use phonon".into());
+    }
+    let voice = cybervoice::phonon::FIRST;
+    let tts = "phonon";
     let settings = gpu::Settings { mode, budget }.validate()?;
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut engine = Engine::new(root.clone());

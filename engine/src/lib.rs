@@ -24,7 +24,9 @@ pub enum Mode {
     #[default]
     Cpu,
     Auto,
-    Gpu,
+    #[serde(alias = "gpu")]
+    Hybrid,
+    Gaming,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +43,16 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// Estimated translation budget and minimum free headroom, both in MiB.
+    pub fn limits(self) -> (u64, u64) {
+        match self.mode {
+            Mode::Cpu => (0, 0),
+            Mode::Auto => (self.budget.min(PREFERRED_LIMIT_MIB), 1536),
+            Mode::Hybrid => (self.budget.min(HARD_LIMIT_MIB), 512),
+            Mode::Gaming => (self.budget.min(640), 2048),
+        }
+    }
+
     pub fn validate(self) -> Result<Self> {
         if !(256..=HARD_LIMIT_MIB).contains(&self.budget) || !self.budget.is_multiple_of(64) {
             return Err("Бюджет VRAM должен быть от 256 до 1024 МиБ с шагом 64.".into());
@@ -65,4 +77,14 @@ pub enum Message {
     Memory(u64),
     Text(String),
     Failure(String),
+}
+
+#[test]
+fn profile_limits() {
+    let limits = |mode, budget| Settings { mode, budget }.limits();
+    assert_eq!(limits(Mode::Cpu, 768), (0, 0));
+    assert_eq!(limits(Mode::Auto, 1024), (768, 1536));
+    assert_eq!(limits(Mode::Gaming, 1024), (640, 2048));
+    assert_eq!(limits(Mode::Gaming, 448), (448, 2048));
+    assert_eq!(limits(Mode::Hybrid, 1024), (1024, 512));
 }

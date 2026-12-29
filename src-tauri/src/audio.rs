@@ -248,7 +248,8 @@ pub fn play(
                     return;
                 }
                 let frames = data.len() / channels;
-                for (offset, frame) in data.chunks_exact_mut(channels).enumerate() {
+                let mut offset = 0;
+                while offset < frames {
                     if current.is_none() {
                         match chunks.try_recv() {
                             Ok(chunk) => current = Some(chunk),
@@ -264,16 +265,23 @@ pub fn play(
                         }
                     }
                     let chunk = current.as_ref().unwrap();
-                    let i = pos as usize;
-                    let a = chunk.samples[i];
-                    let b = chunk.samples.get(i + 1).copied().unwrap_or(a);
-                    let value = (a + (b - a) * ((pos - i as f64) as f32)).clamp(-1., 1.);
-                    frame.fill(value);
-                    if value.abs() > 0.003 && mark.load(SeqCst) == 0 {
+                    let out = &mut data[offset * channels..];
+                    let written = crate::resample::fill(
+                        &chunk.samples,
+                        out,
+                        channels,
+                        chunk.rate as f64 / hz,
+                        &mut pos,
+                    );
+                    if mark.load(SeqCst) == 0
+                        && let Some(i) = out[..written * channels]
+                            .chunks_exact(channels)
+                            .position(|frame| frame[0].abs() > 0.003)
+                    {
                         let ms = start.elapsed().as_millis() as u64;
-                        mark.store(ms + (offset as f64 * 1000. / hz) as u64 + 1, SeqCst);
+                        mark.store(ms + ((offset + i) as f64 * 1000. / hz) as u64 + 1, SeqCst);
                     }
-                    pos += chunk.rate as f64 / hz;
+                    offset += written;
                     if pos >= chunk.samples.len() as f64 {
                         pos = 0.;
                         current = None;

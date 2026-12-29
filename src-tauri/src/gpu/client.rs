@@ -145,8 +145,8 @@ impl Worker {
             Message::Ready(PROTOCOL, s)
                 if gpu
                     && s.layers > 0
-                    && s.estimate <= settings.budget
-                    && s.used.is_some_and(|n| n > 0 && n <= settings.budget) =>
+                    && s.estimate <= settings.limits().0
+                    && s.used.is_some_and(|n| n > 0 && n <= settings.limits().0) =>
             {
                 let mut state = STATUS.lock().unwrap();
                 let peak = state.peak.max(s.peak);
@@ -222,7 +222,7 @@ mod tests {
         for n in [0, 255, 257, 1025, 2048, u64::MAX] {
             assert!(
                 Settings {
-                    mode: Mode::Gpu,
+                    mode: Mode::Hybrid,
                     budget: n
                 }
                 .validate()

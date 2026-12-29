@@ -17,6 +17,7 @@
   let backend = $state('CPU'), available = $state(false), gpu = $state({});
   let voices = $state([]), hasPhonon = $state(false);
   let perf = $state(performancePrefs()), applied = $state('');
+  const cap = $derived(perf.mode==='gaming' ? 640 : perf.mode==='auto' ? 768 : 1024);
   const pending = $derived(applied !== JSON.stringify(perf));
   function storePerf(change) {
     const next=performancePrefs({...perf,...change});
@@ -99,7 +100,7 @@
     try {perf=performancePrefs(JSON.parse(localStorage.getItem('voice-performance')));} catch{}
     applied=JSON.stringify(perf);
     refreshBackend().then(async()=>{
-      prefs.voice=initialVoice(savedVoice,hasPhonon,voices.length);
+      prefs.voice=initialVoice(savedVoice,voices.length || 7);
       await save({},'');
       if(error){
         const reason=error;
@@ -107,7 +108,7 @@
         error=reason+' Горячие клавиши выключены.';
       }
       refresh();
-      await invoke('warmup',{slang:prefs.slang,gpu:{mode:perf.mode,budget:perf.budget},ttsThreads:perf.threads,voiceId:prefs.voice,speed:prefs.speed});
+      await invoke('warmup',{slang:prefs.slang,gpu:{mode:available ? perf.mode : 'cpu',budget:perf.budget},ttsThreads:perf.threads,voiceId:prefs.voice,speed:prefs.speed});
       model='Модели готовы';
     }).catch(e=>{model='Проверьте модели'; error=String(e);})
       .finally(refreshBackend);
@@ -188,17 +189,14 @@
             <Icon name={previewState.previewing?'stop':'play'} size={15}/>{previewState.previewing?'Остановить':'Прослушать'}
           </button>
         </div>
-        <label class="line"><Icon name="audio"/>{prefs.voice>=100?'Голос Phonon':'Голос Kokoro'}
+        <label class="line"><Icon name="audio"/>Голос Phonon
           <select value={prefs.voice} disabled={saving} onchange={e=>save({voice:Number(e.currentTarget.value)})}>
             <optgroup label="Phonon · потоковая речь">
               {#each voices as name,i}<option value={100+i} disabled={!hasPhonon}>Phonon · {i===0?'Основной':name}{hasPhonon?'':' (setup.cmd)'}</option>{/each}
             </optgroup>
-            <optgroup label="Kokoro">
-              {#each Array(11) as _,i}<option value={i}>Kokoro · Голос {i+1}</option>{/each}
-            </optgroup>
           </select>
         </label>
-        <label class="line"><Icon name="arrow"/>Темп · {prefs.voice>=100?'≈':''}{prefs.speed.toFixed(2)}×
+        <label class="line"><Icon name="arrow"/>Темп · ≈{prefs.speed.toFixed(2)}×
           <input type="range" min="0.75" max="1.35" step="0.05" value={prefs.speed}
             oninput={e=>{prefs.speed=Number(e.currentTarget.value);preview.invalidate();}} onchange={()=>save({speed:prefs.speed})}/>
         </label>
@@ -210,12 +208,13 @@
         <label class="line"><Icon name="type"/>Перевод Hy-MT3
           <select value={perf.mode} onchange={e=>storePerf({mode:e.currentTarget.value})}>
             <option value="cpu">CPU</option>
-            <option disabled={!available} value="auto">Авто · эксперимент</option>
-            <option disabled={!available} value="gpu">GPU · эксперимент</option>
+            <option value="auto">Авто</option>
+            <option disabled={!available} value="hybrid">Гибрид · CPU + GPU</option>
+            <option disabled={!available} value="gaming">Игровой</option>
           </select>
         </label>
-        <label class="line"><Icon name="arrow"/>VRAM · {perf.budget} МиБ
-          <input type="range" min="256" max="1024" step="64" value={perf.budget} disabled={perf.mode==='cpu'||!available}
+        <label class="line"><Icon name="arrow"/>VRAM · {Math.min(perf.budget,cap)} МиБ
+          <input type="range" min="256" max={cap} step="64" value={Math.min(perf.budget,cap)} disabled={perf.mode==='cpu'||!available}
             oninput={e=>storePerf({budget:Number(e.currentTarget.value)})}/>
         </label>
         <label class="line"><Icon name="audio"/>Потоки озвучки
@@ -224,12 +223,12 @@
             {#each [1,2,3,4] as n}<option value={n}>CPU · {n} {n===1?'поток':'потока'}</option>{/each}
           </select>
         </label>
-        <p class="explain">{available?'Бюджет расчётный. Пиковое потребление может быть выше. Авто оставляет больше памяти для игры.':'Для ускорения перевода нужна сборка CUDA. В этой сборке доступен CPU.'}</p>
+        <p class="explain">{available?'Бюджет расчётный. Пиковое потребление может быть выше. Игровой режим проверяет запас 2 ГиБ.':'Без пакета ускорения перевод работает на CPU.'}</p>
       </section>
       <section>
         <div class="section-title"><h2>Сейчас</h2><span class="fine">{backend}</span></div>
         <p class="explain">Hy-MT3 · {gpu.layers ? gpu.device+' · слоёв на GPU '+gpu.layers : 'CPU'}<br/>
-          Parakeet и {prefs.voice>=100?'Phonon':'Kokoro'} · CPU
+          Parakeet и Phonon · CPU
           {#if gpu.layers}<br/>VRAM перевода · {gpu.used??'—'} МиБ · пик {gpu.peak??'—'} МиБ · оценка {gpu.estimate} МиБ{/if}
           {#if gpu.reason}<br/>{gpu.reason}{/if}</p>
       </section>

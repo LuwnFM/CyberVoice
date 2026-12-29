@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import {performancePrefs} from '../src/performance.js';
 import {createFlow} from '../src/flow.js';
 
-test('legacy config is CPU only and malformed VRAM budgets fail closed',()=>{
-  assert.deepEqual(performancePrefs(null),{mode:'cpu',budget:768,threads:null});
+test('fresh installs use auto and malformed VRAM budgets fail closed',()=>{
+  assert.deepEqual(performancePrefs(null),{mode:'auto',budget:768,threads:null});
   for(const budget of [-1,0,257,1025,2048,'768',NaN,Infinity])
     assert.equal(performancePrefs({mode:'gpu',budget}).mode,'cpu');
-  for(const mode of ['cpu','auto','gpu']) for(let budget=256;budget<=1024;budget+=64) {
+  assert.equal(performancePrefs({mode:'gpu',budget:768}).mode,'hybrid');
+  for(const mode of ['cpu','auto','hybrid','gaming']) for(let budget=256;budget<=1024;budget+=64) {
     const p={mode,budget,threads:2};
     assert.deepEqual(performancePrefs(JSON.parse(JSON.stringify(p))),p);
   }
@@ -35,12 +36,7 @@ test('long translations prepare silently and only confirmed edits render',async(
 });
 
 import {initialVoice} from '../src/performance.js';
-test('Phonon defaults only on fresh installs and keeps voice IDs stable',()=>{
-  assert.equal(initialVoice(undefined,true,7),100);
-  assert.equal(initialVoice(undefined,false,7),0);
-  for(const id of [0,5,10,100,103,106]){
-    assert.equal(initialVoice(id,true,7),id);
-    assert.equal(initialVoice(id,false,7),id);
-  }
-  assert.equal(initialVoice(99,false,7),0);
+test('Phonon keeps all seven presets and migrates legacy or invalid IDs',()=>{
+  for(const id of [undefined,0,5,10,99,107,100.5,'102']) assert.equal(initialVoice(id,7),100);
+  for(let id=100;id<=106;id++) assert.equal(initialVoice(id,7),id);
 });

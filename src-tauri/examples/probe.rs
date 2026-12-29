@@ -38,7 +38,7 @@ fn main() -> Result<()> {
             }
             (first, parts)
         });
-        let result = engine.render(&en, None, 0, 1., output, Arc::default())?;
+        let result = engine.render(&en, None, 100, 1., output, Arc::default())?;
         let (first, parts) = reader.join().unwrap();
         let first = first.ok_or("Silent output")?;
         println!(
@@ -47,7 +47,7 @@ fn main() -> Result<()> {
         );
         let confirm = Instant::now();
         let (tx, rx) = mpsc::channel();
-        let replay = engine.render(&en, None, 0, 1., tx, Arc::default())?;
+        let replay = engine.render(&en, None, 100, 1., tx, Arc::default())?;
         assert!(replay.cached && rx.try_recv().is_ok());
         println!(
             "After preparation: replay {:?} (before WASAPI and game PTT)",

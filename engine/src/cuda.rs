@@ -41,12 +41,7 @@ pub fn serve(settings: Settings) -> Result<()> {
     let file = root.join("models/translation.gguf");
     let shape = cv_mt::read_shape(&file).ok_or("Неизвестный формат GGUF")?;
     let bytes = file.metadata().map_err(|e| e.to_string())?.len();
-    let auto = settings.mode == Mode::Auto;
-    let budget = if auto {
-        settings.budget.min(cv_mt::PREFERRED_LIMIT_MIB)
-    } else {
-        settings.budget
-    };
+    let (budget, reserve) = settings.limits();
     let plan = cv_mt::plan(bytes, shape, budget);
     if plan.layers == 0 {
         return Err("Бюджета недостаточно для переноса слоёв".into());
@@ -81,7 +76,6 @@ pub fn serve(settings: Settings) -> Result<()> {
         .into_iter()
         .find(|d| d.backend.eq_ignore_ascii_case("CUDA"))
         .ok_or("Не найдено устройство CUDA")?;
-    let reserve = if auto { 1536 } else { 512 };
     if (device.memory_free as u64) / MIB < budget + reserve {
         return Err("Недостаточно свободной VRAM с учётом резерва для игры".into());
     }

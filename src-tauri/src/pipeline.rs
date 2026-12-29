@@ -1,6 +1,5 @@
 use crate::translation::{prompt, replay};
 use crate::{Result, validate};
-use sherpa_onnx::{GenerationConfig, OfflineTts};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{
@@ -10,7 +9,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
-/// Bump when the Kokoro model or its generation settings change so cached
+/// Bump when the Phonon model or its generation settings change so cached
 /// audio from an older model can never be replayed.
 pub(crate) const TTS_REV: u32 = 1;
 
@@ -119,7 +118,6 @@ struct Recording {
 #[derive(Default)]
 pub(crate) struct Voice {
     pub threads: Option<i32>,
-    pub model: Option<OfflineTts>,
     pub phonon: Option<crate::phonon::Speaker>,
     cache: VecDeque<Recording>,
     samples: usize,
@@ -142,6 +140,7 @@ impl Voice {
 
     pub fn say(&mut self, root: &Path, text: &str, sink: &Sink) -> Result<bool> {
         let voice = sink.voice;
+        crate::phonon::name(voice)?;
         let speed = sink.speed;
         validate(text, 900)?;
         if !(0.75..=1.35).contains(&speed) || !text.chars().any(|c| c.is_ascii_alphanumeric()) {
@@ -158,60 +157,17 @@ impl Voice {
             sink.output.send(hit.audio.clone()).map_err(|_| "Стоп")?;
             return Ok(true);
         }
-        if voice >= crate::phonon::FIRST {
-            if self.phonon.is_none() {
-                let threads = self.threads.unwrap_or_else(|| crate::threads("TTS", 4, 4));
-                self.phonon = Some(crate::phonon::Speaker::load(root, threads)?);
-            }
-            let audio = self.phonon.as_mut().unwrap().stream(text, sink)?;
-            self.remember(Recording {
-                text: text.into(),
-                voice,
-                speed,
-                model: TTS_REV,
-                audio,
-            });
-            return Ok(false);
+        if self.phonon.is_none() {
+            let threads = self.threads.unwrap_or_else(|| crate::threads("TTS", 4, 4));
+            self.phonon = Some(crate::phonon::Speaker::load(root, threads)?);
         }
-        let tts = self.load(root, voice)?;
-        let rate = tts.sample_rate() as u32;
-        let output = sink.output.clone();
-        let cancel = sink.cancel.clone();
-        let options = GenerationConfig {
-            sid: voice,
-            speed,
-            ..Default::default()
-        };
-        let send = move |data: &[f32], _: f32| {
-            if cancel.load(SeqCst) {
-                return false;
-            }
-            data.is_empty()
-                || output
-                    .send(Chunk {
-                        rate,
-                        samples: Arc::from(data),
-                    })
-                    .is_ok()
-        };
-        let audio = tts
-            .generate_with_config(text, &options, Some(send))
-            .ok_or("Ошибка синтеза")?;
-        if sink.cancel.load(SeqCst) {
-            return Err("Отменено".into());
-        }
-        if audio.samples().is_empty() || rate < 8000 {
-            return Err("Нет звука".into());
-        }
+        let audio = self.phonon.as_mut().unwrap().stream(text, sink)?;
         self.remember(Recording {
             text: text.into(),
             voice,
             speed,
             model: TTS_REV,
-            audio: Chunk {
-                rate,
-                samples: Arc::from(audio.samples()),
-            },
+            audio,
         });
         Ok(false)
     }
@@ -293,7 +249,7 @@ mod tests {
             .push_front(("Стой!".into(), true, "Stop!".into()));
         engine.voice.remember(Recording {
             text: "Stop!".into(),
-            voice: 0,
+            voice: 100,
             speed: 1.,
             model: TTS_REV,
             audio: Chunk {
@@ -307,12 +263,12 @@ mod tests {
             let result = engine.render("Стой!", Some(slang), voice, speed, output, cancel);
             (result, rx.try_recv().is_ok())
         };
-        let (result, played) = play(0, 1., true, false);
+        let (result, played) = play(100, 1., true, false);
         assert!(played && result.unwrap().cached);
-        assert!(!play(1, 1., true, false).1);
-        assert!(!play(0, 1.1, true, false).1);
-        assert!(!play(0, 1., false, false).1);
-        assert!(!play(0, 1., true, true).1);
+        assert!(!play(101, 1., true, false).1);
+        assert!(!play(100, 1.1, true, false).1);
+        assert!(!play(100, 1., false, false).1);
+        assert!(!play(100, 1., true, true).1);
     }
 
     #[test]
@@ -320,7 +276,7 @@ mod tests {
         let mut engine = crate::Engine::new(Default::default());
         engine
             .configure_gpu(crate::gpu::Settings {
-                mode: crate::gpu::Mode::Gpu,
+                mode: crate::gpu::Mode::Hybrid,
                 budget: 256,
             })
             .unwrap();
@@ -335,7 +291,7 @@ mod tests {
         for i in 0..65 {
             voice.remember(Recording {
                 text: i.to_string(),
-                voice: 0,
+                voice: 100,
                 speed: 1.,
                 model: TTS_REV,
                 audio: Chunk {

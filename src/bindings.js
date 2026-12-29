@@ -1,6 +1,6 @@
 export const defaults = {
   binds: ['F6','F8','F10','F9','KeyV'],
-  enabled:true, ptt:false, slang:true, hide:true, input:'', output:'', voice:0, speed:1
+  enabled:true, ptt:false, slang:true, hide:true, input:'', output:'', voice:100, speed:1
 };
 export const commands = [
   ['type', 'Ввести текст', 'Открыть оверлей и поставить курсор в поле ввода'],

@@ -60,7 +60,7 @@ pub fn plan(model_bytes: u64, shape: ModelShape, budget_mib: u64) -> Plan {
         return Plan::CPU;
     }
     let available = (budget - FIXED_OVERHEAD_MIB) * MIB;
-    let layers = (available / per_layer).min(shape.layers as u64) as u32;
+    let layers = (available / per_layer).min((shape.layers - 1) as u64) as u32;
     if layers < MIN_LAYERS {
         return Plan::CPU;
     }

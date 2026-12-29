@@ -45,7 +45,7 @@ Info "GPU: $gpu ($gpuTotal)"
 # --- models -----------------------------------------------------------------
 $models = @(
   'models\translation.gguf',
-  'models\kokoro-int8-en-v0_19\model.int8.onnx',
+  'models\phonon-31m-en\model.q8.gguf',
   'models\sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8\encoder.int8.onnx'
 )
 foreach ($m in $models) {

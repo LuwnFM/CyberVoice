@@ -4,7 +4,6 @@ set "ERRORLEVEL="
 set "RANDOM="
 set "wait=1"
 set "textOnly="
-set "noPhonon="
 set "voicesOnly="
 set "dev="
 set "status=1"
@@ -16,7 +15,6 @@ if "%~1"=="" goto start
 if /i "%~1"=="-NoPause" goto noPause
 if /i "%~1"=="-TextOnly" goto textOnly
 if /i "%~1"=="-VoicesOnly" goto voicesOnly
-if /i "%~1"=="-NoPhonon" goto noPhonon
 if /i "%~1"=="-Dev" goto dev
 if /i "%~1"=="-Help" goto help
 if /i "%~1"=="/?" goto help
@@ -38,22 +36,16 @@ set "voicesOnly=1"
 shift
 goto args
 
-:noPhonon
-set "noPhonon=1"
-shift
-goto args
-
 :dev
 set "dev=1"
 shift
 goto args
 
 :help
-echo setup.cmd [-TextOnly] [-NoPause] [-NoPhonon] [-VoicesOnly] [-Dev]
+echo setup.cmd [-TextOnly] [-NoPause] [-VoicesOnly] [-Dev]
 echo   -TextOnly  Skip microphone recognition. Run again without it to add dictation.
 echo   -NoPause   Return immediately when finished.
 echo   -VoicesOnly Download or recheck the Phonon pack only.
-echo   -NoPhonon Skip streaming voices and install Kokoro only for speech.
 echo   -Dev       Install models in a source checkout for local builds.
 exit /b 0
 
@@ -107,8 +99,7 @@ if not exist "models\" (
 )
 if defined voicesOnly goto phonon
 call :translation || exit /b 1
-call :speech tts-models kokoro-int8-en-v0_19 c9f0dd393615805b0bab050c340834d5e684e732aec91c0e860cd30e982c08bd "tokens.txt voices.bin espeak-ng-data\phondata model.int8.onnx" || exit /b 1
-if not defined noPhonon call :phonon || exit /b 1
+call :phonon || exit /b 1
 if defined textOnly exit /b 0
 call :speech asr-models sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8 45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d "tokens.txt bpe.vocab encoder.int8.onnx encoder.int8.weights decoder.int8.onnx joiner.int8.onnx" || exit /b 1
 exit /b 0

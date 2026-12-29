@@ -46,7 +46,7 @@ fn main() -> Result<()> {
             }
             None
         });
-        engine.render(&en, None, 0, 1.0, tx, Arc::default())?;
+        engine.render(&en, None, 100, 1.0, tx, Arc::default())?;
         let first = reader.join().unwrap().ok_or("Silent")?;
         println!("{path}\t{asr}\t{ru}\t{preview}\t{en}\t{first}");
     }

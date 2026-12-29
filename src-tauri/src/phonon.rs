@@ -1,4 +1,4 @@
-//! Streaming English TTS. Fixed IDs preserve all saved Kokoro voices.
+//! Streaming English TTS. Keep the existing Phonon preset IDs.
 use crate::{Chunk, Result, pipeline::Sink};
 use ptts::{
     checkpoint::{Checkpoint, ResolveOptions},
@@ -28,7 +28,7 @@ pub fn installed(root: &Path) -> bool {
             .all(|name| dir.join(format!("voices/{name}.safetensors")).is_file())
 }
 
-fn name(id: i32) -> Result<&'static str> {
+pub(crate) fn name(id: i32) -> Result<&'static str> {
     let i = id.checked_sub(FIRST).ok_or("Нет выбранного голоса")?;
     NAMES
         .get(i as usize)
@@ -48,7 +48,7 @@ fn error(e: ptts::Error) -> String {
 impl Speaker {
     pub fn load(root: &Path, _threads: i32) -> Result<Self> {
         if !installed(root) {
-            return Err("Для Phonon запустите setup.cmd или выберите Kokoro".into());
+            return Err("Для Phonon запустите setup.cmd -VoicesOnly".into());
         }
         // xn initializes its thread pool once. On Unix set RAYON_NUM_THREADS
         // before startup, since xn's setter mutates the process environment.
@@ -92,9 +92,7 @@ impl Speaker {
             if samples.is_empty() {
                 continue;
             }
-            if samples.iter().any(|x| !x.is_finite())
-                || full.len() + samples.len() > rate as usize * 180
-            {
+            if !crate::pcm::valid(&samples, full.len(), rate, false) {
                 return Err("Ошибка потока Phonon".into());
             }
             full.extend_from_slice(&samples);
@@ -131,6 +129,6 @@ mod tests {
                 .unwrap_err()
                 .contains("setup.cmd")
         );
-        assert!(e.voice.model.is_none());
+        assert!(e.voice.phonon.is_none());
     }
 }
