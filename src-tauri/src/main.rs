@@ -1,6 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod audio;
+#[cfg(any(windows, test))]
+mod bindings;
+#[cfg(any(windows, test))]
+mod capture;
 #[cfg(windows)]
 mod desktop;
 #[cfg(any(windows, test))]

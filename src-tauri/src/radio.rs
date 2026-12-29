@@ -12,49 +12,7 @@ use windows_sys::Win32::{
 
 static HELD: Mutex<Option<u16>> = Mutex::new(None);
 
-pub fn virtual_key(code: &str) -> Result<u16> {
-    let v = match code {
-        "Space" => VK_SPACE,
-        "Backquote" => VK_OEM_3,
-        "Minus" => VK_OEM_MINUS,
-        "Equal" => VK_OEM_PLUS,
-        "Comma" => VK_OEM_COMMA,
-        "Period" => VK_OEM_PERIOD,
-        "Slash" => VK_OEM_2,
-        "BracketLeft" => VK_OEM_4,
-        "BracketRight" => VK_OEM_6,
-        "Backslash" => VK_OEM_5,
-        "Semicolon" => VK_OEM_1,
-        "Quote" => VK_OEM_7,
-        _ if code.len() == 4
-            && code.starts_with("Key")
-            && code.as_bytes()[3].is_ascii_uppercase() =>
-        {
-            code.as_bytes()[3] as u16
-        }
-        _ if code.len() == 6
-            && code.starts_with("Digit")
-            && code.as_bytes()[5].is_ascii_digit() =>
-        {
-            code.as_bytes()[5] as u16
-        }
-        _ if code.len() == 7
-            && code.starts_with("Numpad")
-            && code.as_bytes()[6].is_ascii_digit() =>
-        {
-            VK_NUMPAD0 + (code.as_bytes()[6] - b'0') as u16
-        }
-        _ => match code.strip_prefix('F').and_then(|n| n.parse::<u16>().ok()) {
-            Some(n @ 1..=24) => VK_F1 + n - 1,
-            _ => {
-                return Err(
-                    "Для чата выберите одну букву, цифру, знак, пробел или F-клавишу".into(),
-                );
-            }
-        },
-    };
-    Ok(v)
-}
+pub use crate::bindings::virtual_key;
 
 fn is_game(hwnd: HWND) -> bool {
     if hwnd.is_null() {

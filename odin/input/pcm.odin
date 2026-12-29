@@ -25,23 +25,26 @@ cv_pcm_v1 :: proc "c" (samples: [^]f32, count, previous: u64, rate, microphone: 
 // Process at most one source block. The caller handles queueing and timing.
 // pos carries a fractional source index across device buffers.
 @(export)
-cv_resample_v1 :: proc "c" (src: [^]f32, n: int, dst: [^]f32, capacity, channels: int,
-                            step: f64, pos: ^f64) -> int {
+cv_resample_v2 :: proc "c" (src: [^]f32, n: int, dst: [^]f32, capacity, channels: int,
+                            step: f64, pos: ^f64, first: ^int) -> int {
     if n <= 0 || channels <= 0 || step <= 0 { return 0 }
     frames := capacity/channels
     written := 0
+    onset := -1
     x := pos^
     for written < frames && x >= 0 && x < f64(n) {
         i := int(x)
         a := src[i]
         b := src[min(i+1, n-1)]
         sample := clamp(a + (b-a)*f32(x-f64(i)), -1, 1)
+        if onset < 0 && abs(sample) > 0.003 { onset = written }
         for channel in 0..<channels {
             dst[written*channels + channel] = sample
         }
         written += 1
         x += step
     }
+    first^ = onset
     pos^ = x
     return written
 }

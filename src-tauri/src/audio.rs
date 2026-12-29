@@ -136,12 +136,7 @@ pub fn capture(name: &str, job: &Arc<Control>, engine: &mut Engine, slang: bool)
                     return;
                 }
                 if let Ok(mut pcm) = write.lock() {
-                    let n = limit - pcm.len();
-                    pcm.extend(
-                        data.chunks_exact(channels)
-                            .take(n)
-                            .map(|frame| frame.iter().sum::<f32>() / channels as f32),
-                    );
+                    crate::capture::append(&mut pcm, data, channels, limit);
                 }
             },
             move |_| failure.failed.store(true, SeqCst),
@@ -150,9 +145,7 @@ pub fn capture(name: &str, job: &Arc<Control>, engine: &mut Engine, slang: bool)
         .map_err(error)?;
     stream.play().map_err(error)?;
     let start = Instant::now();
-    let mut checked = 0;
-    let mut last_sound = 0;
-    let mut attempted = 0;
+    let mut pause = crate::capture::Pause::default();
     let mut preview = None;
     while !job.released.load(SeqCst) {
         job.check()?;
@@ -164,15 +157,7 @@ pub fn capture(name: &str, job: &Arc<Control>, engine: &mut Engine, slang: bool)
         // recording while the recognizer runs and stops accepting data on release.
         let snapshot = {
             let pcm = buffer.lock().map_err(error)?;
-            if let Some(i) = pcm[checked..].iter().rposition(|v| v.abs() >= 0.003) {
-                last_sound = checked + i + 1;
-            }
-            checked = pcm.len();
-            if last_sound > attempted
-                && checked >= attempted + rate
-                && checked - last_sound >= rate / 6
-            {
-                attempted = checked;
+            if crate::capture::preview(&mut pause, &pcm, rate) {
                 Some(pcm.clone())
             } else {
                 None
@@ -193,7 +178,7 @@ pub fn capture(name: &str, job: &Arc<Control>, engine: &mut Engine, slang: bool)
         return Err("Лимит записи 30 с. Повторите короче.".into());
     }
     if let Some((end, ru)) = preview
-        && pcm[end..].iter().all(|v| v.abs() < 0.001)
+        && crate::capture::quiet(&pcm[end..])
     {
         return Ok(ru);
     }
@@ -266,7 +251,7 @@ pub fn play(
                     }
                     let chunk = current.as_ref().unwrap();
                     let out = &mut data[offset * channels..];
-                    let written = crate::resample::fill(
+                    let (written, first_sound) = crate::resample::fill(
                         &chunk.samples,
                         out,
                         channels,
@@ -274,9 +259,7 @@ pub fn play(
                         &mut pos,
                     );
                     if mark.load(SeqCst) == 0
-                        && let Some(i) = out[..written * channels]
-                            .chunks_exact(channels)
-                            .position(|frame| frame[0].abs() > 0.003)
+                        && let Some(i) = first_sound
                     {
                         let ms = start.elapsed().as_millis() as u64;
                         mark.store(ms + ((offset + i) as f64 * 1000. / hz) as u64 + 1, SeqCst);

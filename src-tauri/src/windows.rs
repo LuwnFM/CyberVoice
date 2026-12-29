@@ -1,3 +1,4 @@
+use crate::bindings::{Bind, bind};
 use crate::{desktop::App, radio};
 use cybervoice::Result;
 use serde::{Deserialize, Serialize};
@@ -34,39 +35,6 @@ pub struct Desktop {
     pub settings: Mutex<Option<Settings>>,
     game: AtomicUsize,
     active: Mutex<Option<[Bind; 4]>>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct Bind {
-    vk: u16,
-    mods: u8,
-}
-fn bind(code: &str) -> Result<Bind> {
-    let mut parts = code.split('+');
-    let key = parts.next_back().unwrap_or("");
-    let mut mods = 0;
-    for part in parts {
-        mods |= match part {
-            "Ctrl" => 1,
-            "Alt" => 2,
-            "Shift" => 4,
-            _ => return Err("Проверьте сочетание".into()),
-        };
-    }
-    let vk = match key {
-        "Insert" => VK_INSERT,
-        "Home" => VK_HOME,
-        "End" => VK_END,
-        "Delete" => VK_DELETE,
-        "PageUp" => VK_PRIOR,
-        "PageDown" => VK_NEXT,
-        "ArrowUp" => VK_UP,
-        "ArrowDown" => VK_DOWN,
-        "ArrowLeft" => VK_LEFT,
-        "ArrowRight" => VK_RIGHT,
-        _ => radio::virtual_key(key)?,
-    };
-    Ok(Bind { vk, mods })
 }
 
 fn down(vk: u16) -> bool {

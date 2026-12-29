@@ -1,7 +1,13 @@
 #[cfg(feature = "odin-input")]
-pub fn fill(src: &[f32], dst: &mut [f32], channels: usize, step: f64, pos: &mut f64) -> usize {
+pub fn fill(
+    src: &[f32],
+    dst: &mut [f32],
+    channels: usize,
+    step: f64,
+    pos: &mut f64,
+) -> (usize, Option<usize>) {
     unsafe extern "C" {
-        fn cv_resample_v1(
+        fn cv_resample_v2(
             src: *const f32,
             n: usize,
             dst: *mut f32,
@@ -9,11 +15,13 @@ pub fn fill(src: &[f32], dst: &mut [f32], channels: usize, step: f64, pos: &mut 
             channels: usize,
             step: f64,
             pos: *mut f64,
+            first: *mut isize,
         ) -> usize;
     }
+    let mut first: isize = -1;
     // SAFETY: slices are disjoint, lengths are in samples. No pointer escapes.
-    unsafe {
-        cv_resample_v1(
+    let written = unsafe {
+        cv_resample_v2(
             src.as_ptr(),
             src.len(),
             dst.as_mut_ptr(),
@@ -21,12 +29,20 @@ pub fn fill(src: &[f32], dst: &mut [f32], channels: usize, step: f64, pos: &mut 
             channels,
             step,
             pos,
+            &mut first,
         )
-    }
+    };
+    (written, usize::try_from(first).ok())
 }
 
 #[cfg(any(test, not(feature = "odin-input")))]
-fn reference(src: &[f32], dst: &mut [f32], channels: usize, step: f64, pos: &mut f64) -> usize {
+fn reference(
+    src: &[f32],
+    dst: &mut [f32],
+    channels: usize,
+    step: f64,
+    pos: &mut f64,
+) -> (usize, Option<usize>) {
     let mut written = 0;
     for frame in dst.chunks_exact_mut(channels) {
         if *pos >= src.len() as f64 {
@@ -39,11 +55,20 @@ fn reference(src: &[f32], dst: &mut [f32], channels: usize, step: f64, pos: &mut
         *pos += step;
         written += 1;
     }
-    written
+    let first = dst[..written * channels]
+        .chunks_exact(channels)
+        .position(|frame| frame[0].abs() > 0.003);
+    (written, first)
 }
 
 #[cfg(not(feature = "odin-input"))]
-pub fn fill(src: &[f32], dst: &mut [f32], channels: usize, step: f64, pos: &mut f64) -> usize {
+pub fn fill(
+    src: &[f32],
+    dst: &mut [f32],
+    channels: usize,
+    step: f64,
+    pos: &mut f64,
+) -> (usize, Option<usize>) {
     reference(src, dst, channels, step, pos)
 }
 
@@ -68,4 +93,15 @@ fn same_output_across_device_buffers() {
             }
         }
     }
+}
+
+#[test]
+fn first_sound_is_relative_to_written_frames() {
+    let src = [0., 0.003, -0.003, -0.004, 0.2];
+    let mut pos = 0.;
+    let mut stereo = [1.; 4];
+    assert_eq!(fill(&src, &mut stereo, 2, 1., &mut pos), (2, None));
+    assert_eq!(fill(&src, &mut stereo, 2, 1., &mut pos), (2, Some(1)));
+    assert_eq!(fill(&src, &mut stereo, 2, 1., &mut pos), (1, Some(0)));
+    assert_eq!(fill(&src, &mut stereo, 2, 1., &mut pos), (0, None));
 }
