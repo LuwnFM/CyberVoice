@@ -1,36 +1,31 @@
-mod pcm;
-mod unpack;
-pub use unpack::unpack_model;
 pub mod gpu;
+mod pcm;
 pub mod phonon;
 mod pipeline;
 mod prepared;
+mod voices;
 pub use prepared::Prepared;
 mod slang;
 mod translation;
 pub use pipeline::{Chunk, Metrics};
-use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool, mpsc};
 
 pub use cv_mt::{Result, validate};
-const ASR: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
-fn required(dir: &Path, file: &str) -> Result<Option<String>> {
-    let path = dir.join(file);
-    if !path.exists() {
-        return Err(format!(
-            "Отсутствует {}. Запустите setup.cmd.",
-            path.display()
-        ));
-    }
-    Ok(Some(path.to_string_lossy().into()))
+const ASR: &str = "gigaam-v4";
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    Fast,
+    #[default]
+    Accurate,
 }
 
 use cv_mt::threads;
 pub struct Engine {
     root: PathBuf,
     mt: pipeline::Translations,
-    recognizer: Option<(bool, OfflineRecognizer)>,
+    recognizer: Option<gpu::Worker>,
     voice: pipeline::Voice,
 }
 
@@ -45,7 +40,7 @@ impl Engine {
     }
 
     pub fn set_speech_threads(&mut self, n: i32) -> Result<()> {
-        if !(1..=4).contains(&n) || self.voice.phonon.is_some() {
+        if !(1..=4).contains(&n) || self.voice.speaker.is_some() {
             return Err("Выберите от 1 до 4 потоков и перезапустите приложение".into());
         }
         self.voice.threads = Some(n);
@@ -64,7 +59,7 @@ impl Engine {
 
     pub fn warm_recognition(&mut self, slang: bool) -> Result<()> {
         if self.root.join("models").join(ASR).is_dir() {
-            self.load_asr(slang)?;
+            self.load_asr()?;
             // Exercise the decoder without opening a device or keeping audio.
             let _ = self.recognize_with_slang(16000, &[0.002; 8000], slang);
         }
@@ -132,18 +127,11 @@ impl Engine {
         if !pcm::valid(pcm, 0, rate as u32, true) {
             return Err("Не слышно речи. Проверьте микрофон и повторите.".into());
         }
-        let (boost, asr) = self.load_asr(slang)?;
-        let stream = if *boost {
-            asr.create_stream_with_hotwords(slang::hotwords())
-        } else {
-            asr.create_stream()
-        };
-        stream.accept_waveform(rate, pcm);
-        asr.decode(&stream);
-        let text = stream
-            .get_result()
-            .ok_or("Нет результата распознавания")?
-            .text;
+        let result = self.load_asr()?.recognize(rate, pcm);
+        if result.is_err() {
+            self.recognizer = None;
+        }
+        let text = result?;
         if !text.chars().any(|c| matches!(c, 'А'..='я' | 'ё' | 'Ё')) {
             return Err("Не удалось распознать русскую речь".into());
         }
@@ -158,38 +146,14 @@ impl Engine {
         Ok(text.to_owned())
     }
 
-    fn load_asr(&mut self, slang: bool) -> Result<&(bool, OfflineRecognizer)> {
-        let dir = self.root.join("models").join(ASR);
-        let boost = slang && dir.join("bpe.vocab").is_file();
-        if self
-            .recognizer
-            .as_ref()
-            .is_none_or(|(mode, _)| *mode != boost)
-        {
-            // Drop the previous model before switching decoders to bound memory.
-            self.recognizer = None;
-            let mut cfg = OfflineRecognizerConfig::default();
-            let m = &mut cfg.model_config;
-            m.num_threads = threads("ASR", 3, 4);
-            m.provider = Some("cpu".into());
-            m.model_type = Some("nemo_transducer".into());
-            m.tokens = required(&dir, "tokens.txt")?;
-            required(&dir, "encoder.int8.weights")?;
-            m.transducer.encoder = required(&dir, "encoder.int8.onnx")?;
-            m.transducer.decoder = required(&dir, "decoder.int8.onnx")?;
-            m.transducer.joiner = required(&dir, "joiner.int8.onnx")?;
-            if boost {
-                m.modeling_unit = Some("bpe".into());
-                m.bpe_vocab = required(&dir, "bpe.vocab")?;
-                cfg.decoding_method = Some("modified_beam_search".into());
-                cfg.max_active_paths = 3;
-                cfg.hotwords_score = 1.6;
+    fn load_asr(&mut self) -> Result<&mut gpu::Worker> {
+        if self.recognizer.is_none() {
+            if !self.root.join("models").join(ASR).is_dir() {
+                return Err("Для диктовки запустите setup.cmd без -TextOnly".into());
             }
-            self.recognizer = OfflineRecognizer::create(&cfg).map(|asr| (boost, asr));
+            self.recognizer = Some(gpu::Worker::local(&self.root, "giga")?);
         }
-        self.recognizer
-            .as_ref()
-            .ok_or("Не удалось открыть Parakeet".into())
+        Ok(self.recognizer.as_mut().unwrap())
     }
 
     pub fn synthesize(&mut self, text: &str, voice: i32, speed: f32) -> Result<(u32, Vec<f32>)> {
@@ -230,7 +194,7 @@ mod tests {
         assert!(engine.synthesize("Привет", phonon::FIRST, 1.0).is_err());
         assert!(
             engine.mt.worker.is_none()
-                && engine.voice.phonon.is_none()
+                && engine.voice.speaker.is_none()
                 && engine.recognizer.is_none()
         );
     }

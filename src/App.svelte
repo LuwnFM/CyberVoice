@@ -15,8 +15,28 @@
   let previewState = $state({previewing:false,error:''});
   const preview = createPreview(invoke, patch => Object.assign(previewState, patch));
   let backend = $state('CPU'), available = $state(false), gpu = $state({});
-  let voices = $state([]), hasPhonon = $state(false);
+  let dictation=$state(false), voices = $state([]), installed = $state([]), phononCount=$state(43);
   let perf = $state(performancePrefs()), applied = $state('');
+  let profile=$state('fast'), switching=$state(true), loaded=$state(false);
+  async function selectProfile(next) {
+    switching=true;
+    profile=next;
+    loaded=false;
+    model='Загрузка переводчика';
+    try {
+      const settings=JSON.parse(applied);
+      await invoke('select_profile',{profile:next,gpu:{mode:available ? settings.mode : 'cpu',budget:settings.budget}});
+      loaded=true;
+      localStorage.setItem('translation-profile',next);
+    } finally {await refreshBackend();}
+  }
+  async function changeProfile(next) {
+    if(switching)return;
+    error='';
+    try {await selectProfile(next); model='Переводчик готов';}
+    catch(e){model='Проверьте профиль'; error=String(e);}
+    finally {switching=false;}
+  }
   const cap = $derived(perf.mode==='gaming' ? 640 : perf.mode==='auto' ? 768 : 1024);
   const pending = $derived(applied !== JSON.stringify(perf));
   function storePerf(change) {
@@ -32,7 +52,9 @@
       const current=await invoke('backend');
       available=current.available;
       voices=current.names ?? [];
-      hasPhonon=current.phonon===true;
+      installed=current.installed??[];
+      dictation=current.dictation===true;
+      phononCount=current.phononCount??43;
       gpu=current.status;
       backend=gpu.layers>0?'CPU+GPU':'CPU';
     } catch(e) {error=String(e);}
@@ -48,6 +70,10 @@
     if('voice' in change || 'speed' in change) preview.invalidate();
     const next={...$state.snapshot(prefs),...change};
     try {
+      if('voice' in change) {
+        try {await invoke('select_voice',{voice:next.voice,speed:next.speed});}
+        catch(e){prefs={...prefs}; throw e;}
+      }
       await invoke('configure',{settings:next});
       prefs=next;
       localStorage.setItem('voice-config',JSON.stringify(next));
@@ -98,6 +124,7 @@
       if(Array.isArray(stored.binds)&&stored.binds.length===5&&stored.binds.every(k=>typeof k==='string')) prefs.binds=stored.binds;
     }catch{}
     try {perf=performancePrefs(JSON.parse(localStorage.getItem('voice-performance')));} catch{}
+    try {if(localStorage.getItem('translation-profile')==='accurate')profile='accurate';} catch{}
     applied=JSON.stringify(perf);
     refreshBackend().then(async()=>{
       prefs.voice=initialVoice(savedVoice,voices.length || 7);
@@ -108,10 +135,15 @@
         error=reason+' Горячие клавиши выключены.';
       }
       refresh();
-      await invoke('warmup',{slang:prefs.slang,gpu:{mode:available ? perf.mode : 'cpu',budget:perf.budget},ttsThreads:perf.threads,voiceId:prefs.voice,speed:prefs.speed});
+      const results=await Promise.allSettled([
+        selectProfile(profile),
+        invoke('warmup',{slang:prefs.slang,ttsThreads:perf.threads,voiceId:prefs.voice,speed:prefs.speed})
+      ]);
+      const failed=results.filter(r=>r.status==='rejected');
+      if(failed.length)throw failed.map(r=>String(r.reason)).join(' · ');
       model='Модели готовы';
     }).catch(e=>{model='Проверьте модели'; error=String(e);})
-      .finally(refreshBackend);
+      .finally(()=>{switching=false;});
     const poll=setInterval(()=>{if(!document.hidden && backend!=='CPU')refreshBackend();},2000);
     const result=listen('report',e=>last=e.payload);
     return ()=>{clearInterval(poll);clearTimeout(timer);result.then(off=>off());};
@@ -149,7 +181,7 @@
           <path stroke="currentColor" stroke-width="1.6" d={'M'+(2+i*3.5)+' '+(27-barHeight(i)/2)+'v'+barHeight(i)}/>
         {/each}
       </svg>
-      <div class="statusline"><i class={{warn:model!=='Модели готовы'}}></i>{model}</div>
+      <div class="statusline"><i class={{warn:!loaded||switching||Boolean(error)}}></i>{model}</div>
       <div class="fine">Локально · {backend}</div>
     </div>
     <div class="credit">LuwnFM <span>0.1.3</span></div>
@@ -185,17 +217,22 @@
       </section>
       <section>
         <div class="section-title"><h2>Английская речь</h2>
-          <button class="flat" disabled={saving} onclick={()=>preview.toggle(prefs.voice,prefs.speed)}>
+          <button class="flat" disabled={saving||switching} onclick={()=>preview.toggle(prefs.voice,prefs.speed)}>
             <Icon name={previewState.previewing?'stop':'play'} size={15}/>{previewState.previewing?'Остановить':'Прослушать'}
           </button>
         </div>
-        <label class="line"><Icon name="audio"/>Голос Phonon
-          <select value={prefs.voice} disabled={saving} onchange={e=>save({voice:Number(e.currentTarget.value)})}>
-            <optgroup label="Phonon · потоковая речь">
-              {#each voices as name,i}<option value={100+i} disabled={!hasPhonon}>Phonon · {i===0?'Основной':name}{hasPhonon?'':' (setup.cmd)'}</option>{/each}
-            </optgroup>
+        <label class="line"><Icon name="audio"/>Голос
+          <select value={prefs.voice} disabled={saving||switching} onchange={e=>save({voice:Number(e.currentTarget.value)})}>
+            {#each [['Phonon · основные',0,7],['Phonon · США',7,18],['Phonon · Британия',18,31],['Phonon · персонажи',31,phononCount],['Piper · VCTK',phononCount,voices.length]] as group}
+              <optgroup label={group[0]}>
+                {#each voices.map((name,index)=>({name,index})).slice(group[1],group[2]) as {name,index}}
+                  <option value={100+index} disabled={!installed[index]}>{index>=phononCount?'Piper':'Phonon'} · {index===0?'Основной':name}{installed[index]?'':' (нет)'}</option>
+                {/each}
+              </optgroup>
+            {/each}
           </select>
         </label>
+        {#if installed.includes(false)}<p class="explain">Добавить голоса · setup.cmd -VoicesOnly -MoreVoices</p>{/if}
         <label class="line"><Icon name="arrow"/>Темп · ≈{prefs.speed.toFixed(2)}×
           <input type="range" min="0.75" max="1.35" step="0.05" value={prefs.speed}
             oninput={e=>{prefs.speed=Number(e.currentTarget.value);preview.invalidate();}} onchange={()=>save({speed:prefs.speed})}/>
@@ -205,6 +242,14 @@
     {:else if page===3}
       <section>
         <div class="section-title"><h2>Вычисления</h2><button class="flat" onclick={refreshBackend}><Icon name="reset" size={15}/>Обновить</button></div>
+        <label class="line"><Icon name="type"/>Профиль
+          <select value={profile} disabled={switching} onchange={e=>changeProfile(e.currentTarget.value)}>
+            <option value="fast">Быстрый · OPUS-MT</option>
+            <option value="accurate">Точный · Hy-MT3</option>
+          </select>
+        </label>
+        {#if !loaded && !switching}<button class="flat" onclick={()=>changeProfile(profile)}>Повторить загрузку</button>{/if}
+        {#if profile==='accurate'}
         <label class="line"><Icon name="type"/>Перевод Hy-MT3
           <select value={perf.mode} onchange={e=>storePerf({mode:e.currentTarget.value})}>
             <option value="cpu">CPU</option>
@@ -217,18 +262,19 @@
           <input type="range" min="256" max={cap} step="64" value={Math.min(perf.budget,cap)} disabled={perf.mode==='cpu'||!available}
             oninput={e=>storePerf({budget:Number(e.currentTarget.value)})}/>
         </label>
+        {/if}
         <label class="line"><Icon name="audio"/>Потоки озвучки
           <select value={perf.threads??0} onchange={e=>storePerf({threads:Number(e.currentTarget.value)})}>
             <option value={0}>CPU · по умолчанию</option>
             {#each [1,2,3,4] as n}<option value={n}>CPU · {n} {n===1?'поток':'потока'}</option>{/each}
           </select>
         </label>
-        <p class="explain">{available?'Бюджет расчётный. Пиковое потребление может быть выше. Игровой режим проверяет запас 2 ГиБ.':'Без пакета ускорения перевод работает на CPU.'}</p>
+        <p class="explain">{profile==='fast'?'Перевод на CPU. При смене профиля прежний переводчик выгружается.':available?'Бюджет расчётный. Пиковое потребление может быть выше. Игровой режим проверяет запас 2 ГиБ.':'Без пакета ускорения перевод работает на CPU.'}</p>
       </section>
       <section>
         <div class="section-title"><h2>Сейчас</h2><span class="fine">{backend}</span></div>
-        <p class="explain">Hy-MT3 · {gpu.layers ? gpu.device+' · слоёв на GPU '+gpu.layers : 'CPU'}<br/>
-          Parakeet и Phonon · CPU
+        <p class="explain">{switching?'Загрузка':!loaded?'Переводчик не загружен':profile==='fast'?'OPUS-MT':'Hy-MT3'} · {gpu.layers ? gpu.device+' · слоёв на GPU '+gpu.layers : 'CPU'}<br/>
+          {dictation?'GigaAM и ':''}{prefs.voice>=100+phononCount?'Piper':'Phonon'} · CPU
           {#if gpu.layers}<br/>VRAM перевода · {gpu.used??'—'} МиБ · пик {gpu.peak??'—'} МиБ · оценка {gpu.estimate} МиБ{/if}
           {#if gpu.reason}<br/>{gpu.reason}{/if}</p>
       </section>

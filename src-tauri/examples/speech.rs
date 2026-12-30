@@ -1,3 +1,4 @@
+mod common;
 // Feed one mono WAV path per line. Timings are microseconds, excluding file I/O.
 use cybervoice::{Engine, Result};
 use std::{
@@ -16,9 +17,9 @@ fn main() -> Result<()> {
     }
     for line in io::stdin().lock().lines() {
         let path = line.map_err(|e| e.to_string())?;
-        let wav = sherpa_onnx::Wave::read(&path).ok_or("WAV")?;
+        let (rate, samples) = common::wav(&path)?;
         let start = Instant::now();
-        let ru = engine.recognize_with_slang(wav.sample_rate(), wav.samples(), slang);
+        let ru = engine.recognize_with_slang(rate, &samples, slang);
         let asr = start.elapsed().as_micros();
         let ru = match ru {
             Ok(s) => s,

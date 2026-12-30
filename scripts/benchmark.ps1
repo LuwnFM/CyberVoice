@@ -46,7 +46,7 @@ Info "GPU: $gpu ($gpuTotal)"
 $models = @(
   'models\translation.gguf',
   'models\phonon-31m-en\model.q8.gguf',
-  'models\sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8\encoder.int8.onnx'
+  'models\gigaam-v4\v4_rnnt_encoder.int8.onnx'
 )
 foreach ($m in $models) {
   if (-not (Test-Path $m)) { throw "Missing $m. Run setup.cmd first." }

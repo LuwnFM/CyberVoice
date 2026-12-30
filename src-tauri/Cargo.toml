@@ -8,18 +8,12 @@ default = ["odin-input"]
 odin-input = []
 
 [dependencies]
+base64 = "0.21.7"
 cv-mt = { path = "../engine", default-features = false }
 ptts = { version = "=0.10.2", features = ["hf"] }
 xn = "=0.2.16"
-bzip2 = "0.5.2"
-tar = "0.4.47"
 serde = {version = "1", features = ["derive"]}
 serde_json = "1"
-# Keep ONNX Runtime's Linux C++ ABI isolated from llama.cpp's std::regex.
-[target.'cfg(target_os = "linux")'.dependencies]
-sherpa-onnx = { version = "=1.13.8", default-features = false, features = ["shared"] }
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-sherpa-onnx = "=1.13.8"
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.15.3"
@@ -28,3 +22,6 @@ tauri = {version = "2", features=[]}
 
 [build-dependencies]
 tauri-build = "2"
+
+[dev-dependencies]
+hound = "3.5.1"

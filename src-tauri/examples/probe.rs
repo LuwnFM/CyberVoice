@@ -1,3 +1,4 @@
+mod common;
 // Measure preview and audio readiness separately. Never open an audio device.
 use cybervoice::{Engine, Result};
 use std::sync::{Arc, mpsc};
@@ -15,9 +16,9 @@ fn main() -> Result<()> {
         "Не стреляй!".to_string(),
     ];
     if let Some(path) = std::env::args().nth(1) {
-        let wav = sherpa_onnx::Wave::read(&path).ok_or("WAV")?;
+        let (rate, samples) = common::wav(&path)?;
         let now = Instant::now();
-        phrases.push(engine.recognize(wav.sample_rate(), wav.samples())?);
+        phrases.push(engine.recognize(rate, &samples)?);
         println!("ASR {:?}", now.elapsed());
     }
     for (i, text) in phrases.iter().enumerate() {

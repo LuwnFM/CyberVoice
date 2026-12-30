@@ -1,4 +1,4 @@
-//! Indexed once, shared by Parakeet and Hy-MT. Only matches from the
+//! Indexed once for ASR corrections and both translation profiles. Only matches from the
 //! current sentence are sent to the translator.
 use std::{collections::HashMap, sync::LazyLock};
 
@@ -7,7 +7,6 @@ struct Lexicon {
     english: HashMap<String, &'static str>,
     corrections: HashMap<String, String>,
     max_words: usize,
-    hotwords: String,
 }
 
 static TERMS: LazyLock<Lexicon> = LazyLock::new(Lexicon::load);
@@ -42,14 +41,10 @@ fn key(text: &str) -> String {
 impl Lexicon {
     fn load() -> Self {
         let mut lex = Self::default();
-        let mut hot = Vec::new();
         for (aliases, en) in rows(include_str!("glossary.tsv")) {
-            for (i, alias) in aliases.trim_start_matches('+').split('|').enumerate() {
+            for alias in aliases.trim_start_matches('+').split('|') {
                 for (stem, end) in forms(alias) {
                     let form = format!("{stem}{end}");
-                    if i == 0 && aliases.starts_with('+') {
-                        hot.push(form.clone());
-                    }
                     let k = key(&form);
                     lex.max_words = lex.max_words.max(k.split_whitespace().count());
                     if let Some(old) = lex.english.insert(k, en) {
@@ -58,8 +53,6 @@ impl Lexicon {
                 }
             }
         }
-        // sherpa-onnx accepts per-stream phrases separated by slashes.
-        lex.hotwords = hot.join("/");
         for (target, aliases) in rows(include_str!("asr.tsv")) {
             for (stem, end) in forms(target) {
                 let corrected = format!("{stem}{end}");
@@ -119,8 +112,16 @@ fn matches<'a, T>(
     }
 }
 
-pub fn hotwords() -> &'static str {
-    &TERMS.hotwords
+pub fn for_opus(text: &str) -> String {
+    let mut result = String::new();
+    let mut copied = 0;
+    matches(text, &TERMS.english, |start, end, word| {
+        result.push_str(&text[copied..start]);
+        result.push_str(word);
+        copied = end;
+    });
+    result.push_str(&text[copied..]);
+    result
 }
 
 pub fn correct(text: &str) -> String {
@@ -156,16 +157,8 @@ mod tests {
     #[test]
     fn all_forms_match_and_all_corrections_have_translations() {
         let terms = TERMS.english.values().collect::<HashSet<_>>();
-        let hot: Vec<_> = hotwords().split('/').collect();
-        println!(
-            "{} translations, {} normalized forms, {} hotwords, {} corrections",
-            terms.len(),
-            TERMS.english.len(),
-            hot.len(),
-            TERMS.corrections.len()
-        );
         assert!(terms.len() >= 350 && TERMS.english.len() > 2500);
-        assert!(hot.contains(&"фиксеру") && hot.contains(&"Найт Сити"));
+        assert_eq!(for_opus("Привет, чумба!"), "Привет, choom!");
         for (ru, en) in &TERMS.english {
             assert!(!ru.is_empty() && !en.is_empty());
             assert_eq!(hints(ru), [format!("{ru} translates to {en}")]);
@@ -176,6 +169,14 @@ mod tests {
                 correct(ru)
             );
         }
+    }
+
+    #[test]
+    fn opus_gets_inline_hints_without_prompt() {
+        assert_eq!(
+            for_opus("Привет, чумба! 250 эдди."),
+            "Привет, choom! 250 eddies."
+        );
     }
 
     #[test]
@@ -226,7 +227,7 @@ mod tests {
                 .iter()
                 .any(|term| s.to_lowercase().contains(term))
         };
-        assert!(!excluded(hotwords()));
+        assert_eq!(for_opus(phrase), phrase);
         assert!(
             !TERMS
                 .english

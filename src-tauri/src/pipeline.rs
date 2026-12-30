@@ -15,15 +15,35 @@ pub(crate) const TTS_REV: u32 = 1;
 
 #[derive(Default)]
 pub(crate) struct Translations {
+    profile: crate::Profile,
     pub worker: Option<crate::gpu::Worker>,
     cache: VecDeque<(String, bool, String)>,
 }
 
 impl crate::Engine {
-    // Configure only a fresh engine. Switching the backend requires a restart.
+    pub fn switch_profile(
+        &mut self,
+        profile: crate::Profile,
+        settings: crate::gpu::Settings,
+    ) -> Result<()> {
+        if profile == crate::Profile::Accurate {
+            settings.validate()?;
+        }
+        // Drop waits for process exit. Never overlap two translation models.
+        self.mt = Translations {
+            profile,
+            ..Default::default()
+        };
+        crate::gpu::reset();
+        if profile == crate::Profile::Accurate {
+            self.configure_gpu(settings)?;
+        }
+        self.translate("Добрый вечер.", false).map(|_| ())
+    }
+
     pub fn configure_gpu(&mut self, settings: crate::gpu::Settings) -> Result<()> {
         settings.validate()?;
-        if self.mt.worker.is_some() {
+        if self.mt.profile == crate::Profile::Fast || self.mt.worker.is_some() {
             return Err("Перезапустите CyberVoice".into());
         }
         if settings.mode != crate::gpu::Mode::Cpu {
@@ -59,10 +79,22 @@ impl Translations {
             replay(en, emit)?;
             return Ok(en.clone());
         }
-        let request = prompt(ru, slang);
+        let fast = self.profile == crate::Profile::Fast;
+        let request = match (fast, slang) {
+            (true, true) => crate::slang::for_opus(ru),
+            (true, false) => ru.to_owned(),
+            _ => prompt(ru, slang),
+        };
         loop {
             if self.worker.is_none() {
-                self.worker = Some(crate::gpu::Worker::start(root, Default::default())?);
+                self.worker = Some(if fast {
+                    if !root.join("models/opus-ru-en/model.bin").is_file() {
+                        return Err("Нет OPUS-MT. Запустите setup.cmd".into());
+                    }
+                    crate::gpu::Worker::local(root, "opus")?
+                } else {
+                    crate::gpu::Worker::start(root, Default::default())?
+                });
             }
             let worker = self.worker.as_mut().unwrap();
             let gpu = worker.gpu;
@@ -118,7 +150,8 @@ struct Recording {
 #[derive(Default)]
 pub(crate) struct Voice {
     pub threads: Option<i32>,
-    pub phonon: Option<crate::phonon::Speaker>,
+    selected: Option<i32>,
+    pub speaker: Option<crate::phonon::Speaker>,
     cache: VecDeque<Recording>,
     samples: usize,
 }
@@ -149,6 +182,18 @@ impl Voice {
         if sink.cancel.load(SeqCst) {
             return Err("Отменено".into());
         }
+        if self.selected.is_some_and(|id| id != voice) {
+            // VCTK uses the same graph with a different speaker ID. Phonon
+            // owns the selected embedding, so discard that instance as well.
+            if voice < crate::phonon::PIPER_FIRST
+                || !matches!(self.speaker, Some(crate::phonon::Speaker::Piper(_)))
+            {
+                self.speaker = None;
+            }
+            self.cache.clear();
+            self.samples = 0;
+        }
+        self.selected = Some(voice);
         if let Some(hit) = self
             .cache
             .iter()
@@ -157,11 +202,20 @@ impl Voice {
             sink.output.send(hit.audio.clone()).map_err(|_| "Стоп")?;
             return Ok(true);
         }
-        if self.phonon.is_none() {
+        if self.speaker.is_none() {
             let threads = self.threads.unwrap_or_else(|| crate::threads("TTS", 4, 4));
-            self.phonon = Some(crate::phonon::Speaker::load(root, threads)?);
+            self.speaker = Some(crate::phonon::Speaker::load(root, threads, voice)?);
         }
-        let audio = self.phonon.as_mut().unwrap().stream(text, sink)?;
+        let audio = match self.speaker.as_mut().unwrap().stream(text, sink) {
+            Ok(audio) => audio,
+            Err(e) => {
+                // A cancelled Piper response may still be in the pipe.
+                if voice >= crate::phonon::PIPER_FIRST {
+                    self.speaker = None;
+                }
+                return Err(e);
+            }
+        };
         self.remember(Recording {
             text: text.into(),
             voice,
@@ -283,6 +337,43 @@ mod tests {
         assert!(engine.mt.worker.is_none());
         assert_eq!(crate::gpu::label(), "CPU");
         assert!(!crate::gpu::status().reason.is_empty());
+    }
+
+    #[test]
+    fn missing_fast_model_clears_previous_cache_and_never_uses_hy() {
+        let mut engine = crate::Engine::new("nonexistent-model-folder".into());
+        engine
+            .mt
+            .cache
+            .push_front(("Добрый вечер.".into(), false, "Stale".into()));
+        let err = engine
+            .switch_profile(crate::Profile::Fast, Default::default())
+            .unwrap_err();
+        assert!(err.contains("OPUS-MT"));
+        assert!(engine.mt.cache.is_empty() && engine.mt.worker.is_none());
+        assert!(engine.configure_gpu(Default::default()).is_err());
+    }
+
+    #[test]
+    fn changing_voice_evicts_previous_audio_even_if_loading_fails() {
+        let mut e = crate::Engine::new("nonexistent-model-folder".into());
+        e.voice.selected = Some(100);
+        e.voice.remember(Recording {
+            text: "Test".into(),
+            voice: 100,
+            speed: 1.,
+            model: TTS_REV,
+            audio: Chunk {
+                rate: 24000,
+                samples: Arc::from([0.3]),
+            },
+        });
+        assert!(
+            e.synthesize("Test", crate::phonon::PIPER_FIRST, 1.)
+                .is_err()
+        );
+        assert_eq!(e.voice.samples, 0);
+        assert!(e.voice.cache.is_empty() && e.voice.speaker.is_none());
     }
 
     #[test]

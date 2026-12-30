@@ -24,13 +24,27 @@ fn main() -> Result<()> {
     }
     if args.first().is_some_and(|s| s == "--voices") {
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
+        let installed = cybervoice::phonon::available(&root);
+        if !installed[0] {
+            return Err("Missing Phonon".into());
+        }
         let mut engine = Engine::new(root);
         for (i, name) in cybervoice::phonon::NAMES.iter().enumerate() {
+            if !installed[i] {
+                continue;
+            }
             let voice = cybervoice::phonon::FIRST + i as i32;
             for speed in [1.0, 0.75, 1.35] {
                 let (rate, pcm) =
                     engine.synthesize("Hey, choom. I've got a job for you.", voice, speed)?;
-                if rate != 24000 || !pcm.iter().any(|x| x.abs() > 0.003) {
+                if rate
+                    != (if voice >= cybervoice::phonon::PIPER_FIRST {
+                        22050
+                    } else {
+                        24000
+                    })
+                    || !pcm.iter().any(|x| x.abs() > 0.003)
+                {
                     return Err(format!("Invalid PCM for {name}"));
                 }
                 println!("{name} x{speed} OK");
@@ -47,8 +61,8 @@ fn main() -> Result<()> {
         Some("gaming") => gpu::Mode::Gaming,
         Some("gpu" | "hybrid") => gpu::Mode::Hybrid,
         Some("auto") => gpu::Mode::Auto,
-        Some("cpu") | None => gpu::Mode::Cpu,
-        _ => return Err("Use cpu, auto, hybrid or gaming".into()),
+        Some("cpu" | "fast") | None => gpu::Mode::Cpu,
+        _ => return Err("Use fast, cpu, auto, hybrid or gaming".into()),
     };
     let budget = args
         .get(2)
@@ -65,8 +79,12 @@ fn main() -> Result<()> {
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut engine = Engine::new(root.clone());
     let load = Instant::now();
-    engine.configure_gpu(settings)?;
-    engine.translate("Добрый вечер.", false)?;
+    let profile = if args.get(1).is_some_and(|s| s == "fast") {
+        cybervoice::Profile::Fast
+    } else {
+        cybervoice::Profile::Accurate
+    };
+    engine.switch_profile(profile, settings)?;
     engine.prepare("Ready.", voice, 1.)?;
     let warmup = load.elapsed().as_millis();
     eprintln!("warmup_ms\t{warmup}");
@@ -105,7 +123,7 @@ fn main() -> Result<()> {
     times.sort_unstable();
     let median = (times[(times.len() - 1) / 2] + times[times.len() / 2]) as f64 / 2.0;
     let p95 = times[(times.len() * 95).div_ceil(100) - 1];
-    let result = json!({"tts":tts,"version":env!("CARGO_PKG_VERSION"),"warmup_ms":warmup,"requested":settings,"first_pcm_median_ms":median,"first_pcm_p95_ms":p95,"results":rows});
+    let result = json!({"profile":profile,"tts":tts,"version":env!("CARGO_PKG_VERSION"),"warmup_ms":warmup,"requested":settings,"first_pcm_median_ms":median,"first_pcm_p95_ms":p95,"results":rows});
     let mut md = format!(
         "# CyberVoice {} · {tts}\n\nДо первого PCM после перевода, без WASAPI и PTT. Прогрев {warmup} мс. Медиана {median} мс, P95 {p95} мс. Кэш фраз очищен перед каждой попыткой.\n\n|Реплика|Режим|Перевод, мс|Первый PCM, мс|Весь синтез, мс|\n|---|---|---:|---:|---:|\n",
         env!("CARGO_PKG_VERSION")

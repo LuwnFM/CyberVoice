@@ -51,14 +51,8 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
-      - name: Check native dependencies
-        shell: pwsh
-        run: |
-          $name='sherpa-onnx-v1.13.8-win-x64-static-MT-Release-lib.tar.bz2'
-          $archive=Join-Path $env:RUNNER_TEMP $name
-          Invoke-WebRequest "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/$name" -OutFile $archive
-          if ((Get-FileHash $archive).Hash -ne '56ffcf3c454c1f14f7bc9887286cc8143e7e542dc632804e1c447d5f8d534eaf') { throw 'Incorrect sherpa-onnx archive' }
-          "SHERPA_ONNX_ARCHIVE_DIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - run: python scripts/build_runtime.py
+      - run: .\runtime\python.exe -I -u -X utf8 .\runtime\profile_worker.py check
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib --bins --examples -- -D warnings
       - run: cargo check --locked --manifest-path src-tauri/Cargo.toml --lib --bins
@@ -68,12 +62,18 @@ jobs:
       - run: Copy-Item src-tauri/target/release/cybervoice.exe,src-tauri/target/release/examples/bench.exe ./
       - run: .\benchmark.cmd --check
       - run: node --test tests/setup.test.js
-      - name: Test real streaming voices on manual builds
+      - name: Test CPU profiles and voice switching on manual builds
         if: github.event_name == 'workflow_dispatch'
         run: |
-          .\setup.cmd -VoicesOnly -NoPause
-          if ($LASTEXITCODE -ne 0) { throw 'Phonon setup failed' }
-          .\benchmark.cmd --voices
+          .\setup.cmd -MoreVoices -FastOnly -NoPause
+          if ($LASTEXITCODE -ne 0) { throw 'Model setup failed' }
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml --example profiles
+          if ($LASTEXITCODE) { throw 'Profile build failed' }
+          Copy-Item src-tauri/target/release/examples/profiles.exe ./
+          .\profiles.exe
+          if ($LASTEXITCODE) { throw 'Profile check failed' }
+          # Piper is installed separately by the optional voice pack.
+          Move-Item runtime/piper_tts,runtime/piper_tts-1.9.3.dist-info $env:RUNNER_TEMP
       - name: Verify the release archive layout
         shell: pwsh
         run: |
@@ -92,6 +92,7 @@ jobs:
             setup.cmd
             bench.exe
             benchmark.cmd
+            runtime/
   cpu-engine:
     runs-on: windows-latest
     timeout-minutes: 45

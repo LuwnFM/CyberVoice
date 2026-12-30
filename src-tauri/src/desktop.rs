@@ -17,9 +17,11 @@ const PREVIEW_PHRASE: &str =
     "Hey, choom. I've got a job for you. Interested, or should I find someone else?";
 
 pub struct App {
-    phonon: bool,
+    installed: Vec<bool>,
+    dictation: bool,
     recognition: Arc<Mutex<Engine>>,
     translation: Arc<Mutex<Engine>>,
+    ready: Arc<AtomicBool>,
     speech: Arc<Mutex<Engine>>,
     control: Mutex<Arc<Control>>,
     preview: Mutex<Option<Arc<Control>>>,
@@ -98,7 +100,7 @@ fn preview_stop(app: State<App>) {
 
 #[tauri::command]
 fn backend(app: State<App>) -> serde_json::Value {
-    serde_json::json!({"phonon": app.phonon, "names":cybervoice::phonon::NAMES, "available":cybervoice::gpu::available(),"status":cybervoice::gpu::status()})
+    serde_json::json!({"installed": app.installed, "dictation":app.dictation, "phononCount": cybervoice::phonon::PHONON_COUNT, "names":cybervoice::phonon::NAMES, "available":cybervoice::gpu::available(),"status":cybervoice::gpu::status()})
 }
 
 /// Synthesize the fixed preview phrase with the selected voice and
@@ -203,24 +205,50 @@ enum Task {
     },
 }
 #[tauri::command]
+async fn select_profile(
+    app: State<'_, App>,
+    profile: cybervoice::Profile,
+    gpu: cybervoice::gpu::Settings,
+) -> Result<()> {
+    app.stop();
+    let mt = app.translation.clone();
+    let ready = app.ready.clone();
+    ready.store(false, SeqCst);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut engine = mt.lock().map_err(|_| "Перезапустите приложение")?;
+        engine.switch_profile(profile, gpu)?;
+        ready.store(true, SeqCst);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn select_voice(app: State<'_, App>, voice: i32, speed: f32) -> Result<()> {
+    app.stop();
+    let tts = app.speech.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        tts.lock()
+            .map_err(|_| "Перезапустите приложение")?
+            .prepare("Ready.", voice, speed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn warmup(
     app: State<'_, App>,
     slang: bool,
-    gpu: cybervoice::gpu::Settings,
     tts_threads: Option<i32>,
     voice_id: i32,
     speed: f32,
 ) -> Result<()> {
     let asr = app.recognition.clone();
-    let mt = app.translation.clone();
     let tts = app.speech.clone();
     tauri::async_runtime::spawn_blocking(move || {
         std::thread::scope(|scope| {
-            let text = scope.spawn(|| {
-                let mut engine = mt.lock().map_err(|_| "Перезапустите приложение")?;
-                engine.configure_gpu(gpu)?;
-                engine.translate("Добрый вечер.", false)
-            });
             let voice = scope.spawn(|| {
                 let mut engine = tts.lock().map_err(|_| "Перезапустите приложение")?;
                 if let Some(n) = tts_threads {
@@ -229,7 +257,7 @@ async fn warmup(
                 engine.prepare("Ready.", voice_id, speed)
             });
             let input = asr.lock().unwrap().warm_recognition(slang);
-            text.join().map_err(|_| "Ошибка перевода")??;
+
             voice.join().map_err(|_| "Ошибка синтеза")??;
             input
         })
@@ -245,6 +273,7 @@ async fn process(
     task: Task,
 ) -> Result<serde_json::Value> {
     let job = app.control.lock().unwrap().clone();
+    let ready = app.ready.clone();
     let radio_key = if matches!(&task, Task::Render { transmit: true, .. }) {
         let desktop = handle.state::<Desktop>();
         let config = desktop.settings.lock().unwrap();
@@ -314,6 +343,9 @@ async fn process(
             Task::Translate { text, slang } => {
                 let mut guard = locked()?;
                 job.check()?;
+                if !ready.load(SeqCst) {
+                    return Err("Переводчик не готов. Проверьте профиль.".into());
+                }
                 Ok(guard
                     .translate_cancellable(&text, slang, job.cancelled.clone())?
                     .into())
@@ -398,8 +430,10 @@ pub fn run() {
             }
         })
         .manage(App {
-            phonon: cybervoice::phonon::installed(&root),
+            dictation: root.join("models/gigaam-v4").is_dir(),
+            installed: cybervoice::phonon::available(&root),
             recognition: Arc::new(Mutex::new(Engine::new(root.clone()))),
+            ready: Arc::default(),
             translation: Arc::new(Mutex::new(Engine::new(root.clone()))),
             speech: Arc::new(Mutex::new(Engine::new(root))),
             control: Default::default(),
@@ -420,6 +454,8 @@ pub fn run() {
             windows::options,
             windows::configure,
             windows::report,
+            select_profile,
+            select_voice,
             warmup
         ])
         .build(tauri::generate_context!())
